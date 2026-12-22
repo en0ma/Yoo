@@ -47,6 +47,8 @@ jobs:
         run: python simulation/activation_budget.py
       - name: Screen measured anisotropic liquid crystal indices
         run: python simulation/anisotropic.py
+      - name: Evaluate thermal index matching sensitivity
+        run: python simulation/thermal.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
