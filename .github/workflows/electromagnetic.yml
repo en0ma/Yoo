@@ -51,6 +51,10 @@ jobs:
         run: python simulation/thermal.py
       - name: Validate anisotropic oblique incidence
         run: python simulation/oblique_lc.py
+      - name: Qualify full temperature range
+        run: python simulation/thermal_summary.py
+      - name: Evaluate cooperative activation kinetics
+        run: python simulation/cooperative_bound.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
