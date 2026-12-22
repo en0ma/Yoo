@@ -3,6 +3,8 @@ on:
   pull_request:
     paths:
       - 'simulation/sparse_trigger.py'
+      - 'simulation/sparse_photon_bound.py'
+      - 'simulation/cooperative_selectivity.py'
       - '.github/workflows/sparse-trigger.yml'
   workflow_dispatch:
 jobs:
@@ -24,6 +26,10 @@ jobs:
           OPENBLAS_NUM_THREADS: '1'
           OMP_NUM_THREADS: '1'
         run: python simulation/sparse_trigger.py
+      - name: Chemical photon and selectivity bounds
+        run: |
+          python simulation/sparse_photon_bound.py
+          python simulation/cooperative_selectivity.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
