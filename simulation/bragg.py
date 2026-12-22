@@ -29,7 +29,9 @@ with open("results/bragg.csv","w",newline="") as f:
         for a,pol in product([0,30,60],[0,1]):
             off=np.array([solve(w,a,pol,centers,pairs,1.52) for w in waves])
             on=np.array([solve(w,a,pol,centers,pairs,1.72) for w in waves])
-            ts.append(np.average(off[:,1],weights=v)/np.average(off[:,1],weights=v))
+            ci=np.cos(np.deg2rad(a)); ct=np.sqrt(1-(np.sin(np.deg2rad(a))/1.52)**2)
+            rr=((1.52*ci-ct)/(1.52*ci+ct))**2 if pol==0 else ((ci-1.52*ct)/(ci+1.52*ct))**2
+            ts.append(np.average(off[:,1],weights=v)/(1-rr))
             rs.append(np.average(on[:,0],weights=led))
             ds.append(np.average(on[:,0]-off[:,0],weights=led))
         row=[str(centers),pairs,sum(centers)*pairs*(1/1.72+1/1.52)/4,min(ts),min(rs),min(ds),min(ts)>=.95 and min(ds)>=.5]
