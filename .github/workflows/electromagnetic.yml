@@ -1,0 +1,29 @@
+name: Electromagnetic simulation
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  simulation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: glareshield
+          environment-file: simulation/environment.yml
+      - name: Run RCWA and FDTD benchmarks
+        run: python simulation/verify.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: electromagnetic-results
+          path: results/
