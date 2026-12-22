@@ -6,7 +6,7 @@ from pathlib import Path
 w=np.linspace(.4,.7,16)
 v=np.exp(-.5*((w-.555)/.05)**2)
 spectra=[v*(np.exp(-.5*((w-.45)/.015)**2)+np.exp(-.5*((w-.56)/.065)**2)),v*w**-5/np.expm1(14387.77/(3200*w)),v*sum(np.exp(-.5*((w-c)/.012)**2) for c in [.44,.49,.55,.59,.62])]
-def solve(n,p,h,f,host,wl,a,phi,pol,nG=25):
+def raw_solve(n,p,h,f,host,wl,a,phi,pol,nG=25):
     o=grcwa.obj(nG,[p,0],[0,p],1/wl,np.deg2rad(a),np.deg2rad(phi),verbose=0)
     o.Add_LayerUniform(0,1);o.Add_LayerGrid(h,64,64);o.Add_LayerUniform(0,1.52**2)
     o.Init_Setup(Gmethod=0)
@@ -17,7 +17,28 @@ def solve(n,p,h,f,host,wl,a,phi,pol,nG=25):
     R,T=o.RT_Solve(normalize=1,byorder=1)
     z=np.where(np.all(o.G==0,axis=1))[0][0]
     assert abs(sum(R)+sum(T)-1)<.005
-    return sum(R),T[z],sum(T)-T[z]
+    kxy=np.array([np.sin(np.deg2rad(a))*np.cos(np.deg2rad(phi)),np.sin(np.deg2rad(a))*np.sin(np.deg2rad(phi))])+o.G*wl/p
+    propagating=np.sum(kxy*kxy,axis=1)<1.52**2
+    evanescent=float(np.sum(np.abs(T[~propagating])))
+    if evanescent>1e-5: raise ValueError(f'Nonphysical evanescent flux {evanescent}')
+    return sum(R),T[z],sum(T[propagating])-T[z]
+
+def solve(n,p,h,f,host,wl,a,phi,pol,nG=25):
+    try:
+        return raw_solve(n,p,h,f,host,wl,a,phi,pol,nG)
+    except np.linalg.LinAlgError:
+        print('SINGULAR_RETRY',n,p,h,f,host,wl,a,phi,pol,flush=True)
+        left=np.array(raw_solve(n,p,h,f,host,wl*(1-1e-6),a,phi,pol,nG))
+        right=np.array(raw_solve(n,p,h,f,host,wl*(1+1e-6),a,phi,pol,nG))
+        if np.max(abs(left-right))>0.005: raise ValueError('Unresolved cutoff sensitivity')
+        return (left+right)/2
+# Uniform index-matched benchmark against analytic Fresnel coefficients.
+for a,phi,pol in product([0,30,60,75],[0,45],[0,1]):
+    ci=np.cos(np.deg2rad(a));ct=np.sqrt(1-(np.sin(np.deg2rad(a))/1.52)**2)
+    rr=((1.52*ci-ct)/(1.52*ci+ct))**2 if pol==0 else ((ci-1.52*ct)/(ci+1.52*ct))**2
+    R,T,D=solve(1.52,.18,.12,.35,1.52,.55,a,phi,pol)
+    print("FRESNEL_CHECK",a,phi,pol,R,T,D,rr,flush=True)
+    assert max(abs(R-rr),abs(T-(1-rr)),abs(D))<1e-5
 Path("results").mkdir(exist_ok=True)
 with open("results/resonant_hybrid.csv","w",newline="") as out:
     wr=csv.writer(out);wr.writerow(["n","period_um","height_um","width_fraction","min_relative_spec_T","min_added_R","max_off_diffraction","passes"])
