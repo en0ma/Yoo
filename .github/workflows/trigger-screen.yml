@@ -4,6 +4,7 @@ on:
     paths:
       - 'simulation/subwavelength_trigger.py'
       - 'simulation/trigger_summary.py'
+      - 'simulation/trigger_fdtd.py'
       - '.github/workflows/trigger-screen.yml'
   workflow_dispatch:
 jobs:
@@ -27,6 +28,11 @@ jobs:
         run: python simulation/subwavelength_trigger.py
       - name: Rank optical candidates
         run: python simulation/trigger_summary.py
+      - name: Independent FDTD baseline validation
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: python simulation/trigger_fdtd.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
