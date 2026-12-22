@@ -55,6 +55,8 @@ jobs:
         run: python simulation/thermal_summary.py
       - name: Evaluate cooperative activation kinetics
         run: python simulation/cooperative_bound.py
+      - name: Screen full dielectric tensor matching
+        run: python simulation/tensor_match.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
