@@ -35,6 +35,8 @@ jobs:
           python simulation/adaptive_selectivity.py
           python simulation/sustained_directional.py
           python simulation/angular_coverage.py
+          python simulation/efficiency_bound.py
+          python simulation/coupled_absorption.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
