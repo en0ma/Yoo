@@ -32,6 +32,7 @@ jobs:
           python simulation/sparse_photon_bound.py
           python simulation/cooperative_selectivity.py
           python simulation/nonlinear_selectivity.py
+          python simulation/adaptive_selectivity.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
