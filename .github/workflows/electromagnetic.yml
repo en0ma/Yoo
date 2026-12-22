@@ -72,6 +72,11 @@ jobs:
           python simulation/surface_photon_budget.py
           python simulation/propagation_budget.py
           python simulation/joint_trigger.py
+      - name: Screen directional optical triggers
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: python simulation/directional_trigger.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
