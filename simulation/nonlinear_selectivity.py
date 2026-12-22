@@ -5,7 +5,12 @@ from pathlib import Path
 Path("results").mkdir(exist_ok=True)
 rows=[]
 for bg,head,h,c,tau in product([.1,1,3,10,100,10000],[1,3,10,100],[1,2,4,8,12,20,40,80],[.3,1,3,10,30,100,300,1000,10000],[.001,.003,.01,.03]):
-    def p(I): return 1/(1+(c/I)**h)
+    def p(I):
+        z=h*(math.log(c)-math.log(I))
+        if z>=0:
+            v=math.exp(-z)
+            return v/(1+v)
+        return 1/(1+math.exp(z))
     p0=p(bg)
     p10=p(bg+head)+(p0-p(bg+head))*math.exp(-.01/tau)
     p100=p0+(p10-p0)*math.exp(-.1/tau)
