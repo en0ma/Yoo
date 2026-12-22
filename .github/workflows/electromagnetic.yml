@@ -49,6 +49,8 @@ jobs:
         run: python simulation/anisotropic.py
       - name: Evaluate thermal index matching sensitivity
         run: python simulation/thermal.py
+      - name: Validate anisotropic oblique incidence
+        run: python simulation/oblique_lc.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
