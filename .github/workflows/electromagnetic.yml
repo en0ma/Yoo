@@ -22,6 +22,11 @@ jobs:
           environment-file: simulation/environment.yml
       - name: Run RCWA and FDTD benchmarks
         run: python simulation/verify.py
+      - name: Screen switchable photonic gratings
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: python simulation/screen.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
