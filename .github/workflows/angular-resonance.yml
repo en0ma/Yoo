@@ -1,0 +1,30 @@
+name: Angular resonance screening
+on:
+  pull_request:
+    paths:
+      - 'simulation/angular_resonance.py'
+      - '.github/workflows/angular-resonance.yml'
+  workflow_dispatch:
+jobs:
+  rcwa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash -el {0}
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          environment-file: simulation/environment.yml
+          activate-environment: glareshield
+      - run: python simulation/angular_resonance.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: angular-resonance-results
+          path: results/
