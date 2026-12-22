@@ -61,6 +61,12 @@ jobs:
         run: python simulation/tensor_tolerance.py
       - name: Optimize wide angle reflection bands
         run: python simulation/tensor_redshift.py
+      - name: Qualify combined manufacturing errors
+        run: python simulation/robust_redshift.py
+      - name: Report optical qualification
+        run: python simulation/qualification_report.py
+      - name: Calculate chemical selectivity bounds
+        run: python simulation/selectivity.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
