@@ -41,6 +41,8 @@ jobs:
         env:
           OMP_NUM_THREADS: '1'
         run: python simulation/validate.py
+      - name: Evaluate chemical index and fabrication tolerances
+        run: python simulation/tolerance.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
