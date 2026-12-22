@@ -12,11 +12,11 @@ angles=[0,30,60]
 def solve(n,p,h,f,host,w,angle,pol,nG=15):
     o=grcwa.obj(nG,[p,0],[0,p/8],1/w,np.deg2rad(angle),0,verbose=0)
     o.Add_LayerUniform(0,1)
-    o.Add_LayerGrid(h,128,1)
+    o.Add_LayerGrid(h,128,64)
     o.Add_LayerUniform(0,1.52**2)
-    o.Init_Setup(Gmethod=1)
+    o.Init_Setup(Gmethod=0)
     x=(np.arange(128)+.5)/128
-    o.GridLayer_geteps(np.where(x<f,n*n,host*host))
+    o.GridLayer_geteps(np.repeat(np.where(x<f,n*n,host*host)[:,None],64,axis=1).ravel())
     o.MakeExcitationPlanewave(int(pol==0),0,int(pol==1),0,order=0)
     R,T=o.RT_Solve(normalize=1)
     assert abs(R+T-1)<.005,(R,T)
@@ -40,4 +40,5 @@ with open("results/screen.csv","w",newline="") as f:
         t,r,d=min(normal),min(active),min(added)
         writer.writerow([name,n,p,h,fill,t,r,d,t>=.95 and d>=.5])
         f.flush()
+        print(name,p,h,fill,t,r,d,flush=True)
 print("Screening complete")
