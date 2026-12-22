@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'simulation/subwavelength_trigger.py'
+      - 'simulation/trigger_summary.py'
       - '.github/workflows/trigger-screen.yml'
   workflow_dispatch:
 jobs:
@@ -24,6 +25,8 @@ jobs:
           OPENBLAS_NUM_THREADS: '1'
           OMP_NUM_THREADS: '1'
         run: python simulation/subwavelength_trigger.py
+      - name: Rank optical candidates
+        run: python simulation/trigger_summary.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
