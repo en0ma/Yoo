@@ -41,6 +41,10 @@ jobs:
           python -c "import openmm, ase; print(openmm.Platform.getNumPlatforms(), ase.__version__)"
           lmp -help
   continuum:
+    env:
+      UCX_TLS: tcp,sm,self
+      UCX_NET_DEVICES: all
+      OMP_NUM_THREADS: 2
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -54,4 +58,28 @@ jobs:
           activate-environment: continuum
           python-version: '3.11'
       - run: conda install -y -c conda-forge fenics-dolfinx
-      - run: python -c "import dolfinx; print(dolfinx.__version__)"
+      - name: Finite element diffusion benchmark
+        run: |
+          python - <<'PY'
+          import numpy as np
+          import dolfinx
+          from mpi4py import MPI
+          from dolfinx import mesh, fem
+          from dolfinx.fem.petsc import LinearProblem
+          import ufl
+          for n in (16,32,64):
+              domain=mesh.create_unit_interval(MPI.COMM_WORLD,n)
+              V=fem.functionspace(domain,("Lagrange",1))
+              u,v=ufl.TrialFunction(V),ufl.TestFunction(V)
+              x=ufl.SpatialCoordinate(domain)
+              exact=ufl.sin(np.pi*x[0])
+              facets=mesh.locate_entities_boundary(domain,0,lambda x: np.isclose(x[0],0)|np.isclose(x[0],1))
+              bc=fem.dirichletbc(dolfinx.default_scalar_type(0),fem.locate_dofs_topological(V,0,facets),V)
+              problem=LinearProblem(ufl.inner(ufl.grad(u),ufl.grad(v))*ufl.dx,np.pi**2*exact*v*ufl.dx,bcs=[bc],petsc_options_prefix="gs_bench_",petsc_options={"ksp_type":"preonly","pc_type":"lu"})
+              uh=problem.solve()
+              err=np.sqrt(domain.comm.allreduce(fem.assemble_scalar(fem.form(ufl.inner(uh-exact,uh-exact)*ufl.dx)),op=MPI.SUM))
+              print("GS_FEM_BENCH",n,err,flush=True)
+              if n>16: assert err<previous/3
+              previous=err
+          assert err<0.001
+          PY
