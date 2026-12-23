@@ -28,7 +28,7 @@ def raw_solve(n,p,h,f,host,wl,a,phi,pol,nG=49,kind='single'):
     if evanescent>1e-5: raise ValueError(f'Nonphysical evanescent flux {evanescent}')
     return sum(R),T[z],sum(T[propagating])-T[z]
 
-def solve(n,p,h,f,host,wl,a,phi,pol,nG=25):
+def solve(n,p,h,f,host,wl,a,phi,pol,nG=49,kind='single'):
     try:
         return raw_solve(n,p,h,f,host,wl,a,phi,pol,nG,kind)
     except np.linalg.LinAlgError:
