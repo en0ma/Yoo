@@ -1,0 +1,101 @@
+name: V19 symmetry switched RCWA
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/symmetry-switch.yml'
+  workflow_dispatch:
+jobs:
+  optimize:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        post: [2.05, 2.45]
+    env:
+      POST: ${{ matrix.post }}
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy grcwa==0.1.2
+      - run: |
+          mkdir -p results
+          python -u - <<'PY'
+          import numpy as np, grcwa, os, csv, itertools
+          from scipy.optimize import differential_evolution
+          n=float(os.environ['POST'])
+          def evaluate(v,ng,grid,waves,angles,azimuths):
+              p,h1,h2,r1,r2,gap,delta=v
+              x=(np.arange(grid)+.5)/grid-.5
+              X,Y=np.meshgrid(x,x,indexing='ij')
+              # Fourfold symmetric cross and annulus in two coupled layers.
+              m1=((abs(X)<r1)&(abs(Y)<.44))|((abs(Y)<r1)&(abs(X)<.44))
+              rad=np.hypot(X,Y)
+              m2=(rad<.46)&(rad>r2)
+              rows=[]
+              for state,lam,a,z in itertools.product([0,1],waves,angles,azimuths):
+                  host=1.7
+                  # Checkerboard perturbation of the host breaks in-plane inversion locally.
+                  patch=(X>0)&(Y>0)
+                  epshost=np.where(patch,(host+state*delta)**2,host**2)
+                  theta=np.arcsin(np.sin(np.deg2rad(a))/1.5)
+                  o=grcwa.obj(ng,[p,0],[0,p],1/lam,theta,np.deg2rad(z),verbose=0)
+                  o.Add_LayerUniform(0,2.25)
+                  o.Add_LayerGrid(h1,grid,grid)
+                  o.Add_LayerUniform(gap,host**2)
+                  o.Add_LayerGrid(h2,grid,grid)
+                  o.Add_LayerUniform(0,2.25)
+                  o.Init_Setup()
+                  o.GridLayer_geteps(np.concatenate([np.where(m,n*n,epshost).ravel() for m in [m1,m2]]))
+                  zero=np.flatnonzero(np.all(o.G==0,axis=1))[0]
+                  for pol in [0,1]:
+                      o.MakeExcitationPlanewave(pol,0,1-pol,0,order=0)
+                      R,T=o.RT_Solve(normalize=1,byorder=1)
+                      R,T=np.real(R),np.real(T)
+                      assert abs(R.sum()+T.sum()-1)<1e-5
+                      rows.append([state,lam,a,z,pol,R.sum(),T[zero],T.sum()-T[zero]])
+              a=np.array(rows)
+              off=a[a[:,0]==0,6].min()
+              useful=a[(a[:,0]==1)&(a[:,2]>=15),6].min()
+              glare=[]
+              for ang,z,pol in itertools.product([0,3],azimuths,[0,1]):
+                  b=a[(a[:,0]==1)&(a[:,2]==ang)&(a[:,3]==z)&(a[:,4]==pol)]
+                  # Synthetic photopic LED and halogen proxies.
+                  l=b[:,1]
+                  eye=np.exp(-.5*((l-.555)/.055)**2)
+                  led=.7*np.exp(-.5*((l-.45)/.018)**2)+np.exp(-.5*((l-.57)/.065)**2)
+                  hal=l**-5/np.expm1(14387.77/(l*3000))
+                  glare.extend(np.average(b[:,5],weights=eye*s) for s in [led,hal])
+              return off,useful,min(glare),rows
+          bounds=[(.12,.30),(.06,.4),(.06,.4),(.08,.22),(.12,.35),(.02,.2),(.02,.2)]
+          history=[]
+          def objective(v):
+              try:
+                  off,useful,g,_=evaluate(v,15,32,[.43,.49,.55,.61,.67],[0,3,15,45,75],[0])
+                  score=max(0,.95-off)*3+max(0,.95-useful)*3+max(0,.5-g)+.02*v[-1]
+              except (np.linalg.LinAlgError,AssertionError,ValueError,FloatingPointError):
+                  score=100
+                  off=useful=g=float('nan')
+              history.append([score,*v,off,useful,g])
+              return score
+          res=differential_evolution(objective,bounds,popsize=4,maxiter=12,seed=42,polish=False)
+          with open('results/search.csv','w') as f:
+              w=csv.writer(f);w.writerow(['score','period','h1','h2','cross','ring','gap','delta','off','useful','glare']);w.writerows(history)
+          candidates=sorted(history,key=lambda r:r[0])[:3]
+          for i,row in enumerate(candidates):
+              for ng,grid in [(49,64),(81,96)]:
+                  try:
+                      off,useful,g,raw=evaluate(row[1:8],ng,grid,np.linspace(.4,.7,31),[0,3,15,30,45,60,75],[0,45])
+                      print('GS_SYMMETRY',n,i,ng,off,useful,g,int(off>=.95 and useful>=.95 and g>=.5),row[1:8],flush=True)
+                      with open(f'results/validation_{i}_{ng}.csv','w') as f:
+                          w=csv.writer(f);w.writerow(['state','lambda','angle','azimuth','pol','R','T0','T_other']);w.writerows(raw)
+                  except (np.linalg.LinAlgError,AssertionError,ValueError,FloatingPointError) as e:
+                      print('GS_INVALID',n,i,ng,repr(e),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: symmetry-${{ matrix.post }}
+          path: results/
