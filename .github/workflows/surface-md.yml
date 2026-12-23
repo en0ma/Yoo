@@ -1,0 +1,59 @@
+name: Surface molecular dynamics benchmark
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/surface-md.yml'
+  workflow_dispatch:
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: surface-md
+          python-version: '3.11'
+      - run: conda install -y -c conda-forge openmm numpy
+      - run: |
+          mkdir -p results
+          python -u - <<'PY'
+          import openmm as mm
+          from openmm import unit
+          import numpy as np,csv
+          # Independent tethered coarse-grained rods, not a chemical force field.
+          # Orientation potential U=-J*(u dot n)^2; anchored bead at origin.
+          with open('results/anchoring.csv','w') as f:
+              w=csv.writer(f);w.writerow(['J_kJ_mol','seed','mean_P2','samples'])
+              for J in [0,2.5,10,25]:
+                  for seed in [42,43,44]:
+                      system=mm.System()
+                      system.addParticle(0);system.addParticle(100)
+                      system.addConstraint(0,1,1.0)
+                      force=mm.CustomExternalForce('-J*z*z/(x*x+y*y+z*z)')
+                      force.addGlobalParameter('J',J);force.addParticle(1,[])
+                      system.addForce(force)
+                      integ=mm.LangevinMiddleIntegrator(298.15*unit.kelvin,5/unit.picosecond,.002*unit.picoseconds)
+                      integ.setRandomNumberSeed(seed)
+                      ctx=mm.Context(system,integ,mm.Platform.getPlatformByName('Reference'))
+                      ctx.setPositions([[0,0,0],[1,0,0]]*unit.nanometer)
+                      ctx.setVelocitiesToTemperature(298.15*unit.kelvin,seed)
+                      integ.step(20000)
+                      vals=[]
+                      for i in range(2000):
+                          integ.step(100)
+                          p=ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(unit.nanometer)[1]
+                          vals.append((3*p[2]**2/np.dot(p,p)-1)/2)
+                      row=[J,seed,float(np.mean(vals)),len(vals)]
+                      w.writerow(row);f.flush();print('GS_MD',row,flush=True)
+                      del ctx,integ
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: surface-md
+          path: results/
