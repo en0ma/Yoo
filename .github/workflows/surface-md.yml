@@ -32,21 +32,23 @@ jobs:
               for J in [0,2.5,10,25]:
                   for seed in [42,43,44]:
                       system=mm.System()
-                      system.addParticle(0);system.addParticle(100)
-                      system.addConstraint(0,1,1.0)
+                      system.addParticle(100)
+                      radial=mm.CustomExternalForce('0.5*k*(sqrt(x*x+y*y+z*z)-1)^2')
+                      radial.addGlobalParameter('k',10000.0);radial.addParticle(0,[])
+                      system.addForce(radial)
                       force=mm.CustomExternalForce('-J*z*z/(x*x+y*y+z*z)')
-                      force.addGlobalParameter('J',J);force.addParticle(1,[])
+                      force.addGlobalParameter('J',J);force.addParticle(0,[])
                       system.addForce(force)
                       integ=mm.LangevinMiddleIntegrator(298.15*unit.kelvin,5/unit.picosecond,.002*unit.picoseconds)
                       integ.setRandomNumberSeed(seed)
                       ctx=mm.Context(system,integ,mm.Platform.getPlatformByName('Reference'))
-                      ctx.setPositions([[0,0,0],[1,0,0]]*unit.nanometer)
+                      ctx.setPositions([[1,0,0]]*unit.nanometer)
                       ctx.setVelocitiesToTemperature(298.15*unit.kelvin,seed)
                       integ.step(20000)
                       vals=[]
                       for i in range(2000):
                           integ.step(100)
-                          p=ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(unit.nanometer)[1]
+                          p=ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(unit.nanometer)[0]
                           vals.append((3*p[2]**2/np.dot(p,p)-1)/2)
                       row=[J,seed,float(np.mean(vals)),len(vals)]
                       w.writerow(row);f.flush();print('GS_MD',row,flush=True)
