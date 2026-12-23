@@ -1,4 +1,4 @@
-name: V24.2 atomic materials screening
+name: V24.2.1 atomic materials screening
 on:
   workflow_dispatch:
   pull_request:
@@ -7,16 +7,35 @@ on:
 jobs:
   screen:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
-        candidate: [A-1,A-2,A-3,B-1,B-2,B-3,C-1,C-2,C-3]
+        include:
+          - {candidate: A-1, task: excitation}
+          - {candidate: A-1, task: axis0}
+          - {candidate: A-1, task: axis1}
+          - {candidate: A-1, task: axis2}
+          - {candidate: A-2, task: excitation}
+          - {candidate: A-2, task: axis0}
+          - {candidate: A-2, task: axis1}
+          - {candidate: A-2, task: axis2}
+          - {candidate: A-3, task: excitation}
+          - {candidate: A-3, task: axis0}
+          - {candidate: A-3, task: axis1}
+          - {candidate: A-3, task: axis2}
+          - {candidate: B-1, task: periodic}
+          - {candidate: B-2, task: periodic}
+          - {candidate: B-3, task: periodic}
+          - {candidate: C-1, task: periodic}
+          - {candidate: C-2, task: periodic}
+          - {candidate: C-3, task: periodic}
     env:
       OMP_NUM_THREADS: '2'
       OPENBLAS_NUM_THREADS: '2'
       MKL_NUM_THREADS: '2'
       CANDIDATE: ${{ matrix.candidate }}
+      TASK: ${{ matrix.task }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -24,6 +43,7 @@ jobs:
           python-version: '3.11'
       - run: pip install 'pyscf==2.8.0' 'ase==3.24.0' 'numpy<2' scipy rdkit
       - run: |
+          set -o pipefail
           mkdir -p results
           python -u - <<'PY' | tee results/screen.log
           import os, json, numpy as np, ase, pyscf
@@ -66,10 +86,10 @@ jobs:
               mol=gto.M(atom=atoms,basis='def2-svpd',unit='Angstrom',verbose=4,max_memory=4000)
               mf=dft.RKS(mol).density_fit();mf.xc='cam-b3lyp';mf.grids.level=3
           else:
-              cell=pgto.Cell(atom=atoms,a=a.cell.array,unit='Angstrom',basis='gth-szv',pseudo='gth-pbe',verbose=4,max_memory=4000)
-              cell.precision=1e-6;cell.ke_cutoff=60
+              cell=pgto.Cell(atom=atoms,a=a.cell.array,unit='Angstrom',basis={s:pgto.basis.load('gth-dzvp',s) for s in set(a.get_chemical_symbols())},pseudo='gth-pbe',verbose=4,max_memory=4000)
+              cell.precision=1e-6;cell.ke_cutoff=30
               cell.build()
-              mf=pdft.RKS(cell);mf.xc='pbe'
+              mf=pdft.RKS(cell).density_fit();mf.xc='pbe';mf.grids.level=1
           mf.conv_tol=1e-8;mf.max_cycle=150
           mf.kernel()
           if not mf.converged: raise RuntimeError('SCF not converged')
@@ -77,17 +97,18 @@ jobs:
           result=dict(candidate=os.environ['CANDIDATE'],formula=a.get_chemical_formula(),atoms=len(a),min_distance=float(distances.min()),energy_hartree=float(mf.e_tot),orbital_gap_eV=float((energies[occ==0].min()-energies[occ>0].max())*27.211386),method='CAM-B3LYP molecular' if family=='A' else 'PBE Gamma point fixed geometry')
           print('GS_RESULT',json.dumps(result),flush=True)
           with open('results/electronic.json','w') as f: json.dump(result,f,indent=2)
-          if family=='A':
-              td=tdscf.TDA(mf);td.nstates=12;td.kernel()
+          if family=='A' and os.environ['TASK']=='excitation':
+              td=tdscf.TDA(mf);td.nstates=6;td.kernel()
               if not np.all(td.converged): raise RuntimeError('TDA not converged')
               np.savetxt('results/excitations.csv',np.column_stack([td.e*27.211386,td.oscillator_strength()]),delimiter=',',header='energy_eV,oscillator_strength',comments='')
               print('GS_EXCITATIONS',list(zip(td.e*27.211386,td.oscillator_strength())),flush=True)
+          if family=='A' and os.environ['TASK'].startswith('axis'):
               h0=mf.get_hcore();r=mol.intor_symmetric('int1e_r',comp=3);dm=mf.make_rdm1();e0=mf.e_tot
               mf.conv_tol=1e-12
               e0=mf.kernel(dm0=dm)
               if not mf.converged: raise RuntimeError('tight SCF failed')
               dm=mf.make_rdm1();rows=[]
-              for axis in range(3):
+              for axis in [int(os.environ['TASK'][-1])]:
                   es={}
                   for field in [-.004,-.002,-.001,.001,.002,.004]:
                       mf.get_hcore=lambda *args,field=field,axis=axis:h0+field*r[axis]
@@ -103,5 +124,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: GS817${{ matrix.candidate }}
+          name: GS817${{ matrix.candidate }}-${{ matrix.task }}
           path: results/
