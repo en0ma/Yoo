@@ -1,0 +1,80 @@
+name: Derivative DFT energy screening
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/derivative-dft.yml'
+  workflow_dispatch:
+jobs:
+  reference:
+    strategy:
+      fail-fast: false
+      matrix:
+        candidate: [azobenzene, amino, push_pull, ortho_fluoro]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash -el {0}
+    env:
+      CANDIDATE: ${{ matrix.candidate }}
+      OMP_NUM_THREADS: 2
+      OPENBLAS_NUM_THREADS: 2
+      MKL_NUM_THREADS: 2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: glareshield-chemistry
+          environment-file: simulation/chemistry-environment.yml
+      - run: |
+          mkdir -p results
+          python -u - <<'PY'
+          import csv,re,subprocess,os
+          from pathlib import Path
+          from rdkit import Chem
+          from rdkit.Chem import AllChem,rdMolTransforms
+          from pyscf import gto,dft
+          rows=[]
+          candidates={'azobenzene':'c1ccc(/N=N/c2ccccc2)cc1','amino':'Nc1ccc(/N=N/c2ccccc2)cc1','push_pull':'CN(C)c1ccc(/N=N/c2ccc([N+](=O)[O-])cc2)cc1','ortho_fluoro':'Nc1ccc(/N=N/c2c(F)cccc2F)cc1'}
+          base=candidates[os.environ['CANDIDATE']]
+          for state,smi in [('E',base),('Z',base.replace('N=N/','N=N\\'))]:
+              mol=Chem.AddHs(Chem.MolFromSmiles(smi))
+              ids=mol.GetSubstructMatch(Chem.MolFromSmarts('[c]-[N]=[N]-[c]'))
+              assert len(ids)==4
+              assert AllChem.EmbedMolecule(mol,randomSeed=42)==0
+              AllChem.MMFFOptimizeMolecule(mol)
+              before=rdMolTransforms.GetDihedralDeg(mol.GetConformer(),*ids)
+              work=Path('results')/state
+              work.mkdir(exist_ok=True)
+              Chem.MolToXYZFile(mol,str(work/'input.xyz'))
+              p=subprocess.run(['xtb','input.xyz','--opt','tight','--gfn','2'],cwd=work,capture_output=True,text=True,check=True)
+              (work/'xtb.log').write_text(p.stdout+p.stderr)
+              assert 'GEOMETRY OPTIMIZATION CONVERGED' in p.stdout
+              lines=(work/'xtbopt.xyz').read_text().splitlines()
+              ex=float(re.search(r'energy:\s*([-0-9.]+)',lines[1]).group(1))
+              for i,line in enumerate(lines[2:]):
+                  assert line.split()[0].lower()==mol.GetAtomWithIdx(i).GetSymbol().lower()
+                  mol.GetConformer().SetAtomPosition(i,tuple(map(float,line.split()[1:4])))
+              after=rdMolTransforms.GetDihedralDeg(mol.GetConformer(),*ids)
+              assert (abs(before)>90)==(state=='E')
+              assert (abs(after)>90)==(state=='E')
+              mf=dft.RKS(gto.M(atom=';'.join(lines[2:]),basis='def2-svp',unit='Angstrom'))
+              mf.xc='PBE0'
+              ed=mf.kernel()
+              assert mf.converged
+              large=dft.RKS(gto.M(atom=';'.join(lines[2:]),basis='def2-tzvp',unit='Angstrom')).density_fit()
+              large.xc='PBE0'
+              el=large.kernel()
+              assert large.converged
+              rows.append((state,before,after,ex,ed,el))
+              print('GS_AUDIT',rows[-1],flush=True)
+          with open('results/audit.csv','w') as f:
+              w=csv.writer(f);w.writerow(['state','initial_dihedral','final_dihedral','xtb_hartree','pbe0_svp_hartree','pbe0_tzvp_hartree']);w.writerows(rows)
+          print('GS_AUDIT_DELTA_EV',[(rows[1][i]-rows[0][i])*27.211386 for i in (3,4,5)],flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: derivative-dft-${{ matrix.candidate }}
+          path: results/
