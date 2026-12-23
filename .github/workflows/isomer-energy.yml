@@ -1,0 +1,66 @@
+name: Isomer energy screening
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/isomer-energy.yml'
+  workflow_dispatch:
+jobs:
+  isomers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash -el {0}
+    env:
+      OMP_NUM_THREADS: 2
+      OPENBLAS_NUM_THREADS: 2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: glareshield-chemistry
+          environment-file: simulation/chemistry-environment.yml
+      - name: Optimize E and Z conformers
+        run: |
+          python -u - <<'PY'
+          import csv,re,subprocess
+          from pathlib import Path
+          from rdkit import Chem
+          from rdkit.Chem import AllChem,rdMolTransforms
+          candidates={"azobenzene":"c1ccc(/N=N/c2ccccc2)cc1","aminoazobenzene":"Nc1ccc(/N=N/c2ccccc2)cc1","push_pull":"CN(C)c1ccc(/N=N/c2ccc([N+](=O)[O-])cc2)cc1","ortho_fluoro_amino":"Nc1ccc(/N=N/c2c(F)cccc2F)cc1"}
+          out=Path("results");out.mkdir(exist_ok=True)
+          with (out/"isomer_energy.csv").open("w") as f:
+              w=csv.writer(f);w.writerow(["candidate","isomer","seed","energy_hartree","dihedral_deg","valid"])
+              for name,smi in candidates.items():
+                  best={}
+                  for state in ("E","Z"):
+                      energies=[]
+                      for seed in (42,43,44):
+                          mol=Chem.AddHs(Chem.MolFromSmiles(smi if state=="E" else smi.replace("N=N/","N=N\\")))
+                          assert AllChem.EmbedMolecule(mol,randomSeed=seed)==0
+                          AllChem.MMFFOptimizeMolecule(mol)
+                          ids=mol.GetSubstructMatch(Chem.MolFromSmarts("[c]-[N]=[N]-[c]"))
+                          work=out/name/state/str(seed);work.mkdir(parents=True,exist_ok=True)
+                          Chem.MolToXYZFile(mol,str(work/"input.xyz"))
+                          p=subprocess.run(["xtb","input.xyz","--opt","tight","--gfn","2"],cwd=work,capture_output=True,text=True,check=True)
+                          (work/"xtb.log").write_text(p.stdout+p.stderr)
+                          assert "GEOMETRY OPTIMIZATION CONVERGED" in p.stdout
+                          lines=(work/"xtbopt.xyz").read_text().splitlines()
+                          energy=float(re.search(r"energy:\s*([-0-9.]+)",lines[1]).group(1))
+                          conf=mol.GetConformer()
+                          for i,line in enumerate(lines[2:]):
+                              conf.SetAtomPosition(i,tuple(map(float,line.split()[1:4])))
+                          angle=rdMolTransforms.GetDihedralDeg(conf,*ids)
+                          valid=abs(angle)>90 if state=="E" else abs(angle)<90
+                          w.writerow([name,state,seed,energy,angle,valid]);f.flush()
+                          if valid: energies.append(energy)
+                      assert energies,(name,state)
+                      best[state]=min(energies)
+                  print("GS_ISOMER",name,"delta_eV",(best["Z"]-best["E"])*27.211386,flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: isomer-energy-results
+          path: results/
