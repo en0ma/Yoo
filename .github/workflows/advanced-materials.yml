@@ -1,0 +1,57 @@
+name: Advanced materials GS-301
+on:
+  pull_request:
+    paths:
+      - 'simulation/cholesteric.py'
+      - '.github/workflows/advanced-materials.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  optics:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy scipy
+      - run: OPENBLAS_NUM_THREADS=1 python simulation/cholesteric.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cholesteric-results
+          path: results/
+  molecular:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: molecular
+          python-version: '3.11'
+      - run: conda install -y -c conda-forge openmm ase lammps
+      - run: |
+          python -c "import openmm, ase; print(openmm.Platform.getNumPlatforms(), ase.__version__)"
+          lmp -help
+  continuum:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: continuum
+          python-version: '3.11'
+      - run: conda install -y -c conda-forge fenics-dolfinx
+      - run: python -c "import dolfinx; print(dolfinx.__version__)"
