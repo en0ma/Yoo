@@ -1,0 +1,35 @@
+name: Unified resonator qualification
+on:
+  pull_request:
+    paths:
+      - simulation/resonator_host_absorption.py
+      - simulation/coupled_resonators.py
+      - simulation/unified_resonator_qualification.py
+      - .github/workflows/unified-resonator.yml
+  workflow_dispatch:
+jobs:
+  screen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          environment-file: simulation/environment.yml
+          activate-environment: glareshield
+      - run: |
+          python simulation/coupled_resonators.py
+          python simulation/resonator_host_absorption.py
+          python simulation/unified_resonator_qualification.py
+        env:
+          OPENBLAS_NUM_THREADS: "1"
+          OMP_NUM_THREADS: "1"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unified-resonator
+          path: results/
