@@ -1,0 +1,63 @@
+name: Angular dielectric resonator RCWA
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/angular-resonator.yml'
+  workflow_dispatch:
+jobs:
+  rcwa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        material: [SiN, TiO2]
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      MATERIAL: ${{ matrix.material }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy grcwa==0.1.2
+      - run: |
+          mkdir -p results
+          python -u - <<'PY'
+          import grcwa,numpy as np,csv,os
+          mat=os.environ['MATERIAL']
+          n,p=(2.05,.269269) if mat=='SiN' else (2.45,.222946)
+          # Square periodic posts in silica, active uniform 20 nm film.
+          # All dimensions in micrometres; assumed optical constants.
+          with open('results/angular.csv','w') as f:
+              w=csv.writer(f);w.writerow(['material','period_um','height_um','fill_linear','nG','lambda_um','angle_deg','azimuth_deg','pol','R','T','active_A'])
+              for ng in [25,49]:
+                  for height in [.08,.16]:
+                      for fill in [.35,.55,.75]:
+                          for lam in [.45,.497,.532,.6]:
+                              for angle in [0,3,5,10,20,45,75]:
+                                  for az in [0,45]:
+                                      obj=grcwa.obj(ng,[p,0],[0,p],1/lam,np.deg2rad(angle),np.deg2rad(az),verbose=0)
+                                      obj.Add_LayerUniform(0,1.46**2)
+                                      obj.Add_LayerGrid(height,64,64)
+                                      obj.Add_LayerUniform(.02,(1.46+.002j)**2)
+                                      obj.Add_LayerUniform(0,1.46**2)
+                                      obj.Init_Setup()
+                                      x=(np.arange(64)+.5)/64-.5
+                                      mask=(abs(x[:,None])<fill/2)&(abs(x[None,:])<fill/2)
+                                      obj.GridLayer_geteps(np.where(mask,n*n,1.46**2).ravel())
+                                      for pol in ['s','p']:
+                                          obj.MakeExcitationPlanewave(int(pol=='p'),0,int(pol=='s'),0,order=0)
+                                          R,T=obj.RT_Solve(normalize=1)
+                                          R,T=float(np.real(R)),float(np.real(T))
+                                          A=1-R-T
+                                          assert min(R,T,A)>-1e-5 and max(R,T,A)<1.00001,(R,T,A)
+                                          w.writerow([mat,p,height,fill,ng,lam,angle,az,pol,R,T,A])
+                              f.flush()
+              print('GS_RCWA_COMPLETE',mat,flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: angular-${{ matrix.material }}
+          path: results/
