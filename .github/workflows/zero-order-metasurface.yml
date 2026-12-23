@@ -1,0 +1,66 @@
+name: Zero-order metasurface RCWA
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/zero-order-metasurface.yml'
+  workflow_dispatch:
+jobs:
+  screen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        post: [1.7, 2.05, 2.45]
+    env:
+      POST: ${{ matrix.post }}
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy grcwa==0.1.2
+      - run: |
+          mkdir -p results
+          python -u - <<'PY'
+          import numpy as np,grcwa,csv,os,itertools
+          n=float(os.environ['POST'])
+          x=(np.arange(64)+.5)/64-.5
+          rows=[]
+          for p,h,fill in itertools.product([.14,.16,.20,.22],[.12,.24],[.4,.7]):
+              mask=(abs(x[:,None])<fill/2)&(abs(x[None,:])<fill/2)
+              for ng in [25,49]:
+                  vals=[]
+                  for state,host in [('off',1.7),('on',1.5)]:
+                      for lam,ang,az in itertools.product(np.linspace(.4,.7,16),[0,3,15,30,60,75],[0,45]):
+                          # External air angle; uniform exterior glass n=1.5.
+                          theta=np.arcsin(np.sin(np.deg2rad(ang))/1.5)
+                          o=grcwa.obj(ng,[p,0],[0,p],1/lam,theta,np.deg2rad(az),verbose=0)
+                          o.Add_LayerUniform(0,2.25)
+                          o.Add_LayerGrid(h,64,64)
+                          o.Add_LayerUniform(0,2.25)
+                          o.Init_Setup()
+                          o.GridLayer_geteps(np.where(mask,n*n,host*host).ravel())
+                          for pol in [0,1]:
+                              o.MakeExcitationPlanewave(pol,0,1-pol,0,order=0)
+                              R,T=o.RT_Solve(normalize=1)
+                              ro,to=o.RT_Solve(normalize=1,byorder=1)
+                              zero=np.flatnonzero(np.all(o.G==0,axis=1))[0]
+                              T0=float(np.real(to[zero]))
+                              assert abs(np.sum(to)-T)<1e-5
+                              R,T=float(np.real(R)),float(np.real(T))
+                              assert abs(R+T-1)<1e-5
+                              vals.append((state,lam,ang,az,pol,R,T0))
+                              rows.append([n,p,h,fill,ng,state,lam,ang,az,pol,R,T,T0,T-T0])
+                  off=min(v[6] for v in vals if v[0]=='off')
+                  useful=min(v[6] for v in vals if v[0]=='on' and v[2]>=15)
+                  glare=min(np.mean([v[5] for v in vals if v[0]=='on' and v[2]==a and v[3]==z and v[4]==q]) for a,z,q in itertools.product([0,3],[0,45],[0,1]))
+                  print('GS_ZERO_ORDER',n,p,h,fill,ng,off,useful,glare,int(off>=.95 and useful>=.95 and glare>=.5),flush=True)
+          with open('results/switch.csv','w') as f:
+              w=csv.writer(f);w.writerow(['post_n','period_um','height_um','fill','nG','state','lambda_um','external_angle','azimuth','pol','R','T','T0','T_other']);w.writerows(rows)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zero-order-${{ matrix.post }}
+          path: results/
