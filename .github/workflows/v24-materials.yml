@@ -1,4 +1,4 @@
-name: V24.2.1 atomic materials screening
+name: V24.2.2 periodic materials screening
 on:
   workflow_dispatch:
   pull_request:
@@ -12,36 +12,31 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {candidate: A-1, task: excitation}
-          - {candidate: A-1, task: axis0}
-          - {candidate: A-1, task: axis1}
-          - {candidate: A-1, task: axis2}
-          - {candidate: A-2, task: excitation}
-          - {candidate: A-2, task: axis0}
-          - {candidate: A-2, task: axis1}
-          - {candidate: A-2, task: axis2}
-          - {candidate: A-3, task: excitation}
-          - {candidate: A-3, task: axis0}
-          - {candidate: A-3, task: axis1}
-          - {candidate: A-3, task: axis2}
-          - {candidate: B-1, task: periodic}
-          - {candidate: B-2, task: periodic}
-          - {candidate: B-3, task: periodic}
-          - {candidate: C-1, task: periodic}
-          - {candidate: C-2, task: periodic}
-          - {candidate: C-3, task: periodic}
+          - {candidate: B-1, task: periodic, cutoff: 30}
+          - {candidate: B-1, task: periodic, cutoff: 60}
+          - {candidate: B-2, task: periodic, cutoff: 30}
+          - {candidate: B-2, task: periodic, cutoff: 60}
+          - {candidate: B-3, task: periodic, cutoff: 30}
+          - {candidate: B-3, task: periodic, cutoff: 60}
+          - {candidate: C-1, task: periodic, cutoff: 30}
+          - {candidate: C-1, task: periodic, cutoff: 60}
+          - {candidate: C-2, task: periodic, cutoff: 30}
+          - {candidate: C-2, task: periodic, cutoff: 60}
+          - {candidate: C-3, task: periodic, cutoff: 30}
+          - {candidate: C-3, task: periodic, cutoff: 60}
     env:
       OMP_NUM_THREADS: '2'
       OPENBLAS_NUM_THREADS: '2'
       MKL_NUM_THREADS: '2'
       CANDIDATE: ${{ matrix.candidate }}
       TASK: ${{ matrix.task }}
+      CUTOFF: ${{ matrix.cutoff }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install 'pyscf==2.8.0' 'ase==3.24.0' 'numpy<2' scipy rdkit
+      - run: pip install 'pyscf==2.8.0' 'ase==3.24.0' 'numpy<2' scipy rdkit basis-set-exchange
       - run: |
           set -o pipefail
           mkdir -p results
@@ -51,19 +46,13 @@ jobs:
           from ase.io import write
           from itertools import product
           from pyscf import gto,dft,tdscf
-          from pyscf.pbc import gto as pgto,dft as pdft
+          from pyscf.pbc import gto as pgto,dft as pdft,df
+          import basis_set_exchange as bse
           from rdkit import Chem
           from rdkit.Chem import AllChem
           print('VERSIONS',ase.__version__,pyscf.__version__,flush=True)
           family,num=os.environ['CANDIDATE'].split('-'); n=int(num)-1
-          if family=='A':
-              smiles=['C[Si](C)(OC)c1ccc([Si](C)(C)OC)cc1','C[Si](C)(OC)c1cc([Si](C)(C)OC)ccc1','C[Si](C)(OC)c1cncc([Si](C)(C)OC)c1'][n]
-              m=Chem.AddHs(Chem.MolFromSmiles(smiles))
-              assert AllChem.EmbedMolecule(m,randomSeed=42)==0
-              status=AllChem.MMFFOptimizeMolecule(m,maxIters=1000) if AllChem.MMFFHasAllMoleculeParams(m) else AllChem.UFFOptimizeMolecule(m,maxIters=1000)
-              assert status==0
-              a=Atoms([x.GetSymbol() for x in m.GetAtoms()],positions=m.GetConformer().GetPositions())
-          elif family=='B':
+          if family=='B':
               base=[('Ti',(0,0,0)),('Ti',(.5,.5,.5)),('O',(.305,.305,0)),('O',(.695,.695,0)),('O',(.805,.195,.5)),('O',(.195,.805,.5))]
               cell=np.array([4.594,4.594,2.959]); sy=[]; pos=[]
               for shift in product(range(2),repeat=3):
@@ -82,47 +71,40 @@ jobs:
           distances=a.get_all_distances(mic=bool(a.pbc.any()));np.fill_diagonal(distances,np.inf)
           assert distances.min()>0.8
           atoms=list(zip(a.get_chemical_symbols(),a.positions.tolist()))
-          if family=='A':
-              mol=gto.M(atom=atoms,basis='def2-svpd',unit='Angstrom',verbose=4,max_memory=4000)
-              mf=dft.RKS(mol).density_fit();mf.xc='cam-b3lyp';mf.grids.level=3
-          else:
-              cell=pgto.Cell(atom=atoms,a=a.cell.array,unit='Angstrom',basis={s:pgto.basis.load('gth-dzvp',s) for s in set(a.get_chemical_symbols())},pseudo='gth-pbe',verbose=4,max_memory=4000)
-              cell.precision=1e-6;cell.ke_cutoff=30
-              cell.build()
-              mf=pdft.RKS(cell).density_fit();mf.xc='pbe';mf.grids.level=1
+          elements=sorted(set(a.get_chemical_symbols()))
+          basis={}
+          pseudo={}
+          for symbol in elements:
+              try:
+                  basis[symbol]=pgto.basis.load('gth-dzvp',symbol)
+              except Exception:
+                  # CP2K MOLOPT library shipped with PySCF, then BSE fallback.
+                  try:
+                      basis[symbol]=pgto.basis.load('gth-dzvp-molopt-sr',symbol)
+                  except Exception:
+                      raw=bse.get_basis('GTH-DZVP-MOLOPT-SR',elements=[symbol],fmt='nwchem')
+                      basis[symbol]=gto.basis.parse(raw,symb=symbol)
+              pseudo[symbol]=pgto.pseudo.load('gth-pbe',symbol)
+              print('GS_BASIS_PREFLIGHT',symbol,len(basis[symbol]),pseudo[symbol][0],flush=True)
+          cutoff=int(os.environ['CUTOFF'])
+          cell=pgto.Cell(atom=atoms,a=a.cell.array,unit='Angstrom',basis=basis,pseudo=pseudo,verbose=4,max_memory=2500)
+          cell.precision=1e-6;cell.ke_cutoff=cutoff
+          cell.build()
+          print('GS_CELL',cell.nao_nr(),cell.mesh.tolist(),flush=True)
+          mf=pdft.RKS(cell);mf.xc='pbe'
+          mf.with_df=df.FFTDF(cell)
+          mf.max_memory=2500
           mf.conv_tol=1e-8;mf.max_cycle=150
           mf.kernel()
           if not mf.converged: raise RuntimeError('SCF not converged')
           occ=np.asarray(mf.mo_occ); energies=np.asarray(mf.mo_energy)
-          result=dict(candidate=os.environ['CANDIDATE'],formula=a.get_chemical_formula(),atoms=len(a),min_distance=float(distances.min()),energy_hartree=float(mf.e_tot),orbital_gap_eV=float((energies[occ==0].min()-energies[occ>0].max())*27.211386),method='CAM-B3LYP molecular' if family=='A' else 'PBE Gamma point fixed geometry')
+          result=dict(candidate=os.environ['CANDIDATE'],formula=a.get_chemical_formula(),atoms=len(a),min_distance=float(distances.min()),energy_hartree=float(mf.e_tot),orbital_gap_eV=float((energies[occ==0].min()-energies[occ>0].max())*27.211386),method='PBE Gamma point FFTDF fixed geometry',cutoff_hartree=cutoff,mesh=cell.mesh.tolist())
           print('GS_RESULT',json.dumps(result),flush=True)
           with open('results/electronic.json','w') as f: json.dump(result,f,indent=2)
-          if family=='A' and os.environ['TASK']=='excitation':
-              td=tdscf.TDA(mf);td.nstates=6;td.kernel()
-              if not np.all(td.converged): raise RuntimeError('TDA not converged')
-              np.savetxt('results/excitations.csv',np.column_stack([td.e*27.211386,td.oscillator_strength()]),delimiter=',',header='energy_eV,oscillator_strength',comments='')
-              print('GS_EXCITATIONS',list(zip(td.e*27.211386,td.oscillator_strength())),flush=True)
-          if family=='A' and os.environ['TASK'].startswith('axis'):
-              h0=mf.get_hcore();r=mol.intor_symmetric('int1e_r',comp=3);dm=mf.make_rdm1();e0=mf.e_tot
-              mf.conv_tol=1e-12
-              e0=mf.kernel(dm0=dm)
-              if not mf.converged: raise RuntimeError('tight SCF failed')
-              dm=mf.make_rdm1();rows=[]
-              for axis in [int(os.environ['TASK'][-1])]:
-                  es={}
-                  for field in [-.004,-.002,-.001,.001,.002,.004]:
-                      mf.get_hcore=lambda *args,field=field,axis=axis:h0+field*r[axis]
-                      es[field]=mf.kernel(dm0=dm)
-                      if not mf.converged: raise RuntimeError('finite field SCF failed')
-                  for h in [.001,.002]:
-                      s=es[h]+es[-h];s2=es[2*h]+es[-2*h]
-                      rows.append([axis,h,(2*e0-s)/h**2,(4*s-s2-6*e0)/h**4])
-              np.savetxt('results/static_response.csv',rows,delimiter=',',header='axis,field_au,alpha_au,gamma_au',comments='')
-              print('GS_STATIC_RESPONSE',rows,flush=True)
           PY
         shell: bash
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: GS817${{ matrix.candidate }}-${{ matrix.task }}
+          name: GS817${{ matrix.candidate }}-${{ matrix.cutoff }}Ha
           path: results/
