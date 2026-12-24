@@ -10,8 +10,8 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
+      max-parallel: 6
       matrix:
-        max-parallel: 6
         include:
           - {candidate: GS835-01, nx: 2, ny: 2, pairs: 0, pattern: pristine, spacing: 3.1}
           - {candidate: GS835-02, nx: 2, ny: 2, pairs: 0, pattern: pristine, spacing: 3.33}
