@@ -1,4 +1,4 @@
-name: V24.2.3 composition discovery
+name: V24.2.4 composition and stacking refinement
 on:
   workflow_dispatch:
   pull_request:
@@ -11,22 +11,46 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        max-parallel: 6
         include:
-          - {candidate: C-1, size: 1, cutoff: 45}
-          - {candidate: C-1, size: 1, cutoff: 60}
-          - {candidate: C-1, size: 2, cutoff: 45}
-          - {candidate: C-1, size: 2, cutoff: 60}
-          - {candidate: C-2, size: 2, cutoff: 45}
-          - {candidate: C-2, size: 2, cutoff: 60}
-          - {candidate: C-3, size: 2, cutoff: 45}
-          - {candidate: C-3, size: 2, cutoff: 60}
+          - {candidate: GS835-01, nx: 2, ny: 2, pairs: 0, pattern: pristine, spacing: 3.1}
+          - {candidate: GS835-02, nx: 2, ny: 2, pairs: 0, pattern: pristine, spacing: 3.33}
+          - {candidate: GS835-03, nx: 2, ny: 2, pairs: 0, pattern: pristine, spacing: 3.6}
+          - {candidate: GS835-04, nx: 2, ny: 2, pairs: 1, pattern: paired, spacing: 3.1}
+          - {candidate: GS835-05, nx: 2, ny: 2, pairs: 1, pattern: paired, spacing: 3.33}
+          - {candidate: GS835-06, nx: 2, ny: 2, pairs: 1, pattern: paired, spacing: 3.6}
+          - {candidate: GS835-07, nx: 2, ny: 2, pairs: 1, pattern: separated, spacing: 3.1}
+          - {candidate: GS835-08, nx: 2, ny: 2, pairs: 1, pattern: separated, spacing: 3.33}
+          - {candidate: GS835-09, nx: 2, ny: 2, pairs: 1, pattern: separated, spacing: 3.6}
+          - {candidate: GS835-10, nx: 2, ny: 2, pairs: 1, pattern: split, spacing: 3.1}
+          - {candidate: GS835-11, nx: 2, ny: 2, pairs: 1, pattern: split, spacing: 3.33}
+          - {candidate: GS835-12, nx: 2, ny: 2, pairs: 1, pattern: split, spacing: 3.6}
+          - {candidate: GS835-13, nx: 2, ny: 2, pairs: 2, pattern: cluster, spacing: 3.1}
+          - {candidate: GS835-14, nx: 2, ny: 2, pairs: 2, pattern: cluster, spacing: 3.33}
+          - {candidate: GS835-15, nx: 2, ny: 2, pairs: 2, pattern: cluster, spacing: 3.6}
+          - {candidate: GS835-16, nx: 2, ny: 2, pairs: 2, pattern: distributed, spacing: 3.1}
+          - {candidate: GS835-17, nx: 2, ny: 2, pairs: 2, pattern: distributed, spacing: 3.33}
+          - {candidate: GS835-18, nx: 2, ny: 2, pairs: 2, pattern: distributed, spacing: 3.6}
+          - {candidate: GS835-19, nx: 2, ny: 3, pairs: 0, pattern: pristine, spacing: 3.1}
+          - {candidate: GS835-20, nx: 2, ny: 3, pairs: 0, pattern: pristine, spacing: 3.33}
+          - {candidate: GS835-21, nx: 2, ny: 3, pairs: 0, pattern: pristine, spacing: 3.6}
+          - {candidate: GS835-22, nx: 2, ny: 3, pairs: 1, pattern: paired, spacing: 3.1}
+          - {candidate: GS835-23, nx: 2, ny: 3, pairs: 1, pattern: paired, spacing: 3.33}
+          - {candidate: GS835-24, nx: 2, ny: 3, pairs: 1, pattern: paired, spacing: 3.6}
+          - {candidate: GS835-25, nx: 2, ny: 3, pairs: 2, pattern: cluster, spacing: 3.1}
+          - {candidate: GS835-26, nx: 2, ny: 3, pairs: 2, pattern: cluster, spacing: 3.33}
+          - {candidate: GS835-27, nx: 2, ny: 3, pairs: 2, pattern: cluster, spacing: 3.6}
     env:
       OMP_NUM_THREADS: '2'
       OPENBLAS_NUM_THREADS: '2'
       MKL_NUM_THREADS: '2'
       CANDIDATE: ${{ matrix.candidate }}
-      SIZE: ${{ matrix.size }}
-      CUTOFF: ${{ matrix.cutoff }}
+      NX: ${{ matrix.nx }}
+      NY: ${{ matrix.ny }}
+      PAIRS: ${{ matrix.pairs }}
+      PATTERN: ${{ matrix.pattern }}
+      SPACING: ${{ matrix.spacing }}
+      CUTOFF: '45'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -47,23 +71,21 @@ jobs:
           from rdkit import Chem
           from rdkit.Chem import AllChem
           print('VERSIONS',ase.__version__,pyscf.__version__,flush=True)
-          family,num=os.environ['CANDIDATE'].split('-'); n=int(num)-1
-          size=int(os.environ['SIZE'])
-          if family=='B':
-              base=[('Ti',(0,0,0)),('Ti',(.5,.5,.5)),('O',(.305,.305,0)),('O',(.695,.695,0)),('O',(.805,.195,.5)),('O',(.195,.805,.5))]
-              cell=np.array([4.594,4.594,2.959]); sy=[]; pos=[]
-              for shift in product(range(2),repeat=3):
-                  for s,p in base: sy.append(s);pos.append((np.array(p)+shift)*cell)
-              for j in [i for i,s in enumerate(sy) if s=='Ti'][:n]: sy[j]='Si'
-              a=Atoms(sy,positions=pos,cell=2*cell,pbc=True)
-          else:
-              b=1.45; ax=3*b; ay=np.sqrt(3)*b; sy=[];pos=[]
-              for z in [5,8.33]:
-                  for i,j in product(range(size),repeat=2):
-                      for s,x,y in [('B',0,0),('N',b,0),('B',1.5*b,ay/2),('N',2.5*b,ay/2)]:
-                          sy.append(s if z==5 else ('N' if s=='B' else 'B'));pos.append([x+i*ax,y+j*ay,z])
-              for j in range(2*n): sy[j]='C'
-              a=Atoms(sy,positions=pos,cell=[size*ax,size*ay,20],pbc=True)
+          nx=int(os.environ['NX']); ny=int(os.environ['NY'])
+          n=int(os.environ['PAIRS']); pattern=os.environ['PATTERN']; spacing=float(os.environ['SPACING'])
+          b=1.45; ax=3*b; ay=np.sqrt(3)*b; sy=[];pos=[]
+          for layer,z in enumerate([5,5+spacing]):
+              for i,j in product(range(nx),range(ny)):
+                  for symbol,x,y in [('B',0,0),('N',b,0),('B',1.5*b,ay/2),('N',2.5*b,ay/2)]:
+                      sy.append(symbol if layer==0 else ('N' if symbol=='B' else 'B'))
+                      pos.append([x+i*ax,y+j*ay,z])
+          layer_size=4*nx*ny
+          indices={'pristine':[], 'paired':[0,1], 'separated':[0,layer_size-1], 'split':[0,layer_size], 'cluster':[0,1,2,3], 'distributed':[0,1,layer_size-2,layer_size-1]}[pattern]
+          assert len(indices)==2*n and len(set(indices))==2*n
+          assert sum(sy[i]=='B' for i in indices)==n and sum(sy[i]=='N' for i in indices)==n
+          for i in indices: sy[i]='C'
+          a=Atoms(sy,positions=pos,cell=[nx*ax,ny*ay,20],pbc=True)
+          print('GS_DESIGN',nx,ny,pattern,spacing,indices,flush=True)
           write('results/structure.xyz',a,format='extxyz')
           distances=a.get_all_distances(mic=bool(a.pbc.any()));np.fill_diagonal(distances,np.inf)
           assert distances.min()>0.8
@@ -99,7 +121,7 @@ jobs:
               mf.kernel(dm0=dm)
           if not mf.converged: raise RuntimeError('SCF not converged')
           occ=np.asarray(mf.mo_occ); energies=np.asarray(mf.mo_energy)
-          result=dict(candidate=os.environ['CANDIDATE'],formula=a.get_chemical_formula(),atoms=len(a),min_distance=float(distances.min()),energy_hartree=float(mf.e_tot),orbital_gap_eV=float((energies[occ==0].min()-energies[occ>0].max())*27.211386),method='PBE Gamma point FFTDF fixed geometry',cutoff_hartree=cutoff,mesh=cell.mesh.tolist(),supercell=size,carbon_fraction=a.get_chemical_symbols().count('C')/len(a))
+          result=dict(candidate=os.environ['CANDIDATE'],formula=a.get_chemical_formula(),atoms=len(a),min_distance=float(distances.min()),energy_hartree=float(mf.e_tot),orbital_gap_eV=float((energies[occ==0].min()-energies[occ>0].max())*27.211386),method='PBE Gamma point FFTDF fixed geometry',cutoff_hartree=cutoff,mesh=cell.mesh.tolist(),supercell=[nx,ny],pattern=pattern,spacing_angstrom=spacing,substitution_indices=indices,carbon_fraction=a.get_chemical_symbols().count('C')/len(a))
           print('GS_RESULT',json.dumps(result),flush=True)
           with open('results/electronic.json','w') as f: json.dump(result,f,indent=2)
           PY
@@ -107,5 +129,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: GS830${{ matrix.candidate }}-${{ matrix.size }}x${{ matrix.size }}-${{ matrix.cutoff }}Ha
+          name: ${{ matrix.candidate }}
           path: results/
