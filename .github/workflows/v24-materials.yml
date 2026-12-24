@@ -1,4 +1,4 @@
-name: V24.2.2 periodic materials screening
+name: V24.2.3 composition discovery
 on:
   workflow_dispatch:
   pull_request:
@@ -12,24 +12,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {candidate: B-1, task: periodic, cutoff: 30}
-          - {candidate: B-1, task: periodic, cutoff: 60}
-          - {candidate: B-2, task: periodic, cutoff: 30}
-          - {candidate: B-2, task: periodic, cutoff: 60}
-          - {candidate: B-3, task: periodic, cutoff: 30}
-          - {candidate: B-3, task: periodic, cutoff: 60}
-          - {candidate: C-1, task: periodic, cutoff: 30}
-          - {candidate: C-1, task: periodic, cutoff: 60}
-          - {candidate: C-2, task: periodic, cutoff: 30}
-          - {candidate: C-2, task: periodic, cutoff: 60}
-          - {candidate: C-3, task: periodic, cutoff: 30}
-          - {candidate: C-3, task: periodic, cutoff: 60}
+          - {candidate: C-1, size: 1, cutoff: 45}
+          - {candidate: C-1, size: 1, cutoff: 60}
+          - {candidate: C-1, size: 2, cutoff: 45}
+          - {candidate: C-1, size: 2, cutoff: 60}
+          - {candidate: C-2, size: 2, cutoff: 45}
+          - {candidate: C-2, size: 2, cutoff: 60}
+          - {candidate: C-3, size: 2, cutoff: 45}
+          - {candidate: C-3, size: 2, cutoff: 60}
     env:
       OMP_NUM_THREADS: '2'
       OPENBLAS_NUM_THREADS: '2'
       MKL_NUM_THREADS: '2'
       CANDIDATE: ${{ matrix.candidate }}
-      TASK: ${{ matrix.task }}
+      SIZE: ${{ matrix.size }}
       CUTOFF: ${{ matrix.cutoff }}
     steps:
       - uses: actions/checkout@v4
@@ -52,6 +48,7 @@ jobs:
           from rdkit.Chem import AllChem
           print('VERSIONS',ase.__version__,pyscf.__version__,flush=True)
           family,num=os.environ['CANDIDATE'].split('-'); n=int(num)-1
+          size=int(os.environ['SIZE'])
           if family=='B':
               base=[('Ti',(0,0,0)),('Ti',(.5,.5,.5)),('O',(.305,.305,0)),('O',(.695,.695,0)),('O',(.805,.195,.5)),('O',(.195,.805,.5))]
               cell=np.array([4.594,4.594,2.959]); sy=[]; pos=[]
@@ -62,11 +59,11 @@ jobs:
           else:
               b=1.45; ax=3*b; ay=np.sqrt(3)*b; sy=[];pos=[]
               for z in [5,8.33]:
-                  for i,j in product(range(4),repeat=2):
+                  for i,j in product(range(size),repeat=2):
                       for s,x,y in [('B',0,0),('N',b,0),('B',1.5*b,ay/2),('N',2.5*b,ay/2)]:
                           sy.append(s if z==5 else ('N' if s=='B' else 'B'));pos.append([x+i*ax,y+j*ay,z])
               for j in range(2*n): sy[j]='C'
-              a=Atoms(sy,positions=pos,cell=[4*ax,4*ay,20],pbc=True)
+              a=Atoms(sy,positions=pos,cell=[size*ax,size*ay,20],pbc=True)
           write('results/structure.xyz',a,format='extxyz')
           distances=a.get_all_distances(mic=bool(a.pbc.any()));np.fill_diagonal(distances,np.inf)
           assert distances.min()>0.8
@@ -95,10 +92,14 @@ jobs:
           mf.with_df=df.FFTDF(cell)
           mf.max_memory=2500
           mf.conv_tol=1e-8;mf.max_cycle=150
+          mf.chkfile='results/scf.chk'
           mf.kernel()
+          if not mf.converged:
+              dm=mf.make_rdm1();mf.level_shift=0.3;mf.damp=0.2;mf.max_cycle=200
+              mf.kernel(dm0=dm)
           if not mf.converged: raise RuntimeError('SCF not converged')
           occ=np.asarray(mf.mo_occ); energies=np.asarray(mf.mo_energy)
-          result=dict(candidate=os.environ['CANDIDATE'],formula=a.get_chemical_formula(),atoms=len(a),min_distance=float(distances.min()),energy_hartree=float(mf.e_tot),orbital_gap_eV=float((energies[occ==0].min()-energies[occ>0].max())*27.211386),method='PBE Gamma point FFTDF fixed geometry',cutoff_hartree=cutoff,mesh=cell.mesh.tolist())
+          result=dict(candidate=os.environ['CANDIDATE'],formula=a.get_chemical_formula(),atoms=len(a),min_distance=float(distances.min()),energy_hartree=float(mf.e_tot),orbital_gap_eV=float((energies[occ==0].min()-energies[occ>0].max())*27.211386),method='PBE Gamma point FFTDF fixed geometry',cutoff_hartree=cutoff,mesh=cell.mesh.tolist(),supercell=size,carbon_fraction=a.get_chemical_symbols().count('C')/len(a))
           print('GS_RESULT',json.dumps(result),flush=True)
           with open('results/electronic.json','w') as f: json.dump(result,f,indent=2)
           PY
@@ -106,5 +107,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: GS817${{ matrix.candidate }}-${{ matrix.cutoff }}Ha
+          name: GS830${{ matrix.candidate }}-${{ matrix.size }}x${{ matrix.size }}-${{ matrix.cutoff }}Ha
           path: results/
