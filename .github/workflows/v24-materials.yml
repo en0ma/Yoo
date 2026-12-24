@@ -1,4 +1,4 @@
-name: V24.2.4 composition and stacking refinement
+name: V24.2.5 dispersion corrected geometry relaxation
 on:
   workflow_dispatch:
   pull_request:
@@ -15,31 +15,15 @@ jobs:
         include:
           - {candidate: GS835-01, nx: 2, ny: 2, pairs: 0, pattern: pristine, spacing: 3.1}
           - {candidate: GS835-02, nx: 2, ny: 2, pairs: 0, pattern: pristine, spacing: 3.33}
-          - {candidate: GS835-03, nx: 2, ny: 2, pairs: 0, pattern: pristine, spacing: 3.6}
           - {candidate: GS835-04, nx: 2, ny: 2, pairs: 1, pattern: paired, spacing: 3.1}
           - {candidate: GS835-05, nx: 2, ny: 2, pairs: 1, pattern: paired, spacing: 3.33}
           - {candidate: GS835-06, nx: 2, ny: 2, pairs: 1, pattern: paired, spacing: 3.6}
-          - {candidate: GS835-07, nx: 2, ny: 2, pairs: 1, pattern: separated, spacing: 3.1}
           - {candidate: GS835-08, nx: 2, ny: 2, pairs: 1, pattern: separated, spacing: 3.33}
-          - {candidate: GS835-09, nx: 2, ny: 2, pairs: 1, pattern: separated, spacing: 3.6}
-          - {candidate: GS835-10, nx: 2, ny: 2, pairs: 1, pattern: split, spacing: 3.1}
           - {candidate: GS835-11, nx: 2, ny: 2, pairs: 1, pattern: split, spacing: 3.33}
-          - {candidate: GS835-12, nx: 2, ny: 2, pairs: 1, pattern: split, spacing: 3.6}
-          - {candidate: GS835-13, nx: 2, ny: 2, pairs: 2, pattern: cluster, spacing: 3.1}
           - {candidate: GS835-14, nx: 2, ny: 2, pairs: 2, pattern: cluster, spacing: 3.33}
-          - {candidate: GS835-15, nx: 2, ny: 2, pairs: 2, pattern: cluster, spacing: 3.6}
-          - {candidate: GS835-16, nx: 2, ny: 2, pairs: 2, pattern: distributed, spacing: 3.1}
           - {candidate: GS835-17, nx: 2, ny: 2, pairs: 2, pattern: distributed, spacing: 3.33}
-          - {candidate: GS835-18, nx: 2, ny: 2, pairs: 2, pattern: distributed, spacing: 3.6}
-          - {candidate: GS835-19, nx: 2, ny: 3, pairs: 0, pattern: pristine, spacing: 3.1}
           - {candidate: GS835-20, nx: 2, ny: 3, pairs: 0, pattern: pristine, spacing: 3.33}
-          - {candidate: GS835-21, nx: 2, ny: 3, pairs: 0, pattern: pristine, spacing: 3.6}
-          - {candidate: GS835-22, nx: 2, ny: 3, pairs: 1, pattern: paired, spacing: 3.1}
           - {candidate: GS835-23, nx: 2, ny: 3, pairs: 1, pattern: paired, spacing: 3.33}
-          - {candidate: GS835-24, nx: 2, ny: 3, pairs: 1, pattern: paired, spacing: 3.6}
-          - {candidate: GS835-25, nx: 2, ny: 3, pairs: 2, pattern: cluster, spacing: 3.1}
-          - {candidate: GS835-26, nx: 2, ny: 3, pairs: 2, pattern: cluster, spacing: 3.33}
-          - {candidate: GS835-27, nx: 2, ny: 3, pairs: 2, pattern: cluster, spacing: 3.6}
     env:
       OMP_NUM_THREADS: '2'
       OPENBLAS_NUM_THREADS: '2'
@@ -56,21 +40,20 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install 'pyscf==2.8.0' 'ase==3.24.0' 'numpy<2' scipy rdkit basis-set-exchange
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y cp2k
+          pip install 'ase==3.24.0' 'numpy<2'
+          command -v cp2k.psmp
+          ls /usr/share/cp2k
       - run: |
           set -o pipefail
           mkdir -p results
           python -u - <<'PY' | tee results/screen.log
-          import os, json, numpy as np, ase, pyscf
+          import os, json, numpy as np, ase
           from ase import Atoms
           from ase.io import write
           from itertools import product
-          from pyscf import gto,dft,tdscf
-          from pyscf.pbc import gto as pgto,dft as pdft,df
-          import basis_set_exchange as bse
-          from rdkit import Chem
-          from rdkit.Chem import AllChem
-          print('VERSIONS',ase.__version__,pyscf.__version__,flush=True)
           nx=int(os.environ['NX']); ny=int(os.environ['NY'])
           n=int(os.environ['PAIRS']); pattern=os.environ['PATTERN']; spacing=float(os.environ['SPACING'])
           b=1.45; ax=3*b; ay=np.sqrt(3)*b; sy=[];pos=[]
@@ -89,41 +72,97 @@ jobs:
           write('results/structure.xyz',a,format='extxyz')
           distances=a.get_all_distances(mic=bool(a.pbc.any()));np.fill_diagonal(distances,np.inf)
           assert distances.min()>0.8
-          atoms=list(zip(a.get_chemical_symbols(),a.positions.tolist()))
-          elements=sorted(set(a.get_chemical_symbols()))
-          basis={}
-          pseudo={}
-          for symbol in elements:
-              try:
-                  basis[symbol]=pgto.basis.load('gth-dzvp',symbol)
-              except Exception:
-                  # CP2K MOLOPT library shipped with PySCF, then BSE fallback.
-                  try:
-                      basis[symbol]=pgto.basis.load('gth-dzvp-molopt-sr',symbol)
-                  except Exception:
-                      raw=bse.get_basis('GTH-DZVP-MOLOPT-SR',elements=[symbol],fmt='nwchem')
-                      basis[symbol]=gto.basis.parse(raw,symb=symbol)
-              pseudo[symbol]=pgto.pseudo.load('gth-pbe',symbol)
-              print('GS_BASIS_PREFLIGHT',symbol,len(basis[symbol]),pseudo[symbol][0],flush=True)
-          cutoff=int(os.environ['CUTOFF'])
-          cell=pgto.Cell(atom=atoms,a=a.cell.array,unit='Angstrom',basis=basis,pseudo=pseudo,verbose=4,max_memory=2500)
-          cell.precision=1e-6;cell.ke_cutoff=cutoff
-          cell.build()
-          print('GS_CELL',cell.nao_nr(),cell.mesh.tolist(),flush=True)
-          mf=pdft.RKS(cell);mf.xc='pbe'
-          mf.with_df=df.FFTDF(cell)
-          mf.max_memory=2500
-          mf.conv_tol=1e-8;mf.max_cycle=150
-          mf.chkfile='results/scf.chk'
-          mf.kernel()
-          if not mf.converged:
-              dm=mf.make_rdm1();mf.level_shift=0.3;mf.damp=0.2;mf.max_cycle=200
-              mf.kernel(dm0=dm)
-          if not mf.converged: raise RuntimeError('SCF not converged')
-          occ=np.asarray(mf.mo_occ); energies=np.asarray(mf.mo_energy)
-          result=dict(candidate=os.environ['CANDIDATE'],formula=a.get_chemical_formula(),atoms=len(a),min_distance=float(distances.min()),energy_hartree=float(mf.e_tot),orbital_gap_eV=float((energies[occ==0].min()-energies[occ>0].max())*27.211386),method='PBE Gamma point FFTDF fixed geometry',cutoff_hartree=cutoff,mesh=cell.mesh.tolist(),supercell=[nx,ny],pattern=pattern,spacing_angstrom=spacing,substitution_indices=indices,carbon_fraction=a.get_chemical_symbols().count('C')/len(a))
-          print('GS_RESULT',json.dumps(result),flush=True)
-          with open('results/electronic.json','w') as f: json.dump(result,f,indent=2)
+          coords='\n'.join(f'{symbol} {x:.10f} {y:.10f} {z:.10f}' for symbol,(x,y,z) in zip(a.get_chemical_symbols(),a.positions))
+          kinds='\n'.join(f'&KIND {symbol}\n BASIS_SET DZVP-MOLOPT-SR-GTH\n POTENTIAL GTH-PBE\n&END KIND' for symbol in sorted(set(sy)))
+          inp=f"""&GLOBAL
+            PROJECT relax
+            RUN_TYPE GEO_OPT
+            PRINT_LEVEL MEDIUM
+          &END GLOBAL
+          &FORCE_EVAL
+            METHOD Quickstep
+            &DFT
+              BASIS_SET_FILE_NAME /usr/share/cp2k/BASIS_MOLOPT
+              POTENTIAL_FILE_NAME /usr/share/cp2k/GTH_POTENTIALS
+              &MGRID
+                CUTOFF 500
+                REL_CUTOFF 60
+              &END MGRID
+              &SCF
+                EPS_SCF 1.0E-7
+                MAX_SCF 150
+                &DIAGONALIZATION
+                &END
+                &MIXING
+                  METHOD BROYDEN_MIXING
+                  ALPHA 0.2
+                &END
+              &END SCF
+              &XC
+                &XC_FUNCTIONAL PBE
+                &END XC_FUNCTIONAL
+                &VDW_POTENTIAL
+                  POTENTIAL_TYPE PAIR_POTENTIAL
+                  &PAIR_POTENTIAL
+                    TYPE DFTD3(BJ)
+                    PARAMETER_FILE_NAME /usr/share/cp2k/dftd3.dat
+                    REFERENCE_FUNCTIONAL PBE
+                    R_CUTOFF 15
+                  &END PAIR_POTENTIAL
+                &END VDW_POTENTIAL
+              &END XC
+            &END DFT
+            &SUBSYS
+              &CELL
+                ABC {nx*ax} {ny*ay} 20
+                PERIODIC XYZ
+              &END CELL
+              &COORD
+          {coords}
+              &END COORD
+          {kinds}
+            &END SUBSYS
+          &END FORCE_EVAL
+          &MOTION
+            &GEO_OPT
+              OPTIMIZER BFGS
+              MAX_ITER 60
+              MAX_FORCE 0.0009
+              RMS_FORCE 0.0006
+            &END GEO_OPT
+            &PRINT
+              &TRAJECTORY
+                FORMAT XYZ
+              &END TRAJECTORY
+            &END PRINT
+          &END MOTION
+          """
+          open('results/relax.inp','w').write(inp)
+          json.dump(dict(candidate=os.environ['CANDIDATE'],formula=a.get_chemical_formula(),pattern=pattern,initial_spacing=spacing,layer_size=layer_size),open('results/design.json','w'))
+          PY
+          cd results
+          cp2k.psmp -i relax.inp -o relax.out
+          python -u - <<'PY'
+          import json,re,numpy as np
+          from ase.io import read,write
+          d=json.load(open('design.json'))
+          log=open('relax.out').read()
+          frames=read('relax-pos-1.xyz',index=':')
+          a=frames[-1]; initial=read('structure.xyz')
+          a.set_cell(initial.cell);a.set_pbc(True)
+          write('relaxed.xyz',a,format='extxyz')
+          n=d['layer_size']
+          energies=re.findall(r'ENERGY\\|.*?(-?\\d+\\.\\d+)\\s*        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.candidate }}
+          path: results/
+,log,re.M)
+          d.update(converged='GEOMETRY OPTIMIZATION COMPLETED' in log,frames=len(frames),final_spacing=float(abs(a.positions[n:,2].mean()-a.positions[:n,2].mean())),initial_energy_hartree=float(energies[0]) if energies else None,final_energy_hartree=float(energies[-1]) if energies else None,method='CP2K PBE-D3(BJ) fixed cell Gamma')
+          print('GS_RESULT',json.dumps(d),flush=True)
+          json.dump(d,open('relaxation.json','w'),indent=2)
+          if not d['converged']: raise RuntimeError('Geometry optimization not converged')
           PY
         shell: bash
       - uses: actions/upload-artifact@v4
