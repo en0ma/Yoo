@@ -1,8 +1,5 @@
 name: Azo reaction pathway screening
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/reaction-path.yml'
   workflow_dispatch:
 jobs:
   scan:

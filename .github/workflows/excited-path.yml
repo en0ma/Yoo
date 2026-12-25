@@ -1,8 +1,5 @@
 name: Azo excited-state pathway screening
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/excited-path.yml'
   workflow_dispatch:
 jobs:
   scan:

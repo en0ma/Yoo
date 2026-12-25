@@ -1,9 +1,5 @@
 name: Advanced materials GS-301
 on:
-  pull_request:
-    paths:
-      - 'simulation/cholesteric.py'
-      - '.github/workflows/advanced-materials.yml'
   workflow_dispatch:
 permissions:
   contents: read

@@ -1,8 +1,5 @@
 name: Zero-order metasurface RCWA
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/zero-order-metasurface.yml'
   workflow_dispatch:
 jobs:
   screen:

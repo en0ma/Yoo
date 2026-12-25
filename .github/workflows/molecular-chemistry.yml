@@ -1,11 +1,5 @@
 name: Molecular chemistry screening
 on:
-  pull_request:
-    paths:
-      - 'simulation/chemistry-environment.yml'
-      - 'simulation/molecular_screen.py'
-      - 'simulation/molecular_kinetics.py'
-      - '.github/workflows/molecular-chemistry.yml'
   workflow_dispatch:
 jobs:
   chemistry:

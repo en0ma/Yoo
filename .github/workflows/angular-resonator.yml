@@ -1,8 +1,5 @@
 name: Angular dielectric resonator RCWA
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/angular-resonator.yml'
   workflow_dispatch:
 jobs:
   rcwa:

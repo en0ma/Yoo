@@ -1,8 +1,5 @@
 name: V19 symmetry switched RCWA
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/symmetry-switch.yml'
   workflow_dispatch:
 jobs:
   optimize:

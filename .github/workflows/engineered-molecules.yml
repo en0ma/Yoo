@@ -1,8 +1,5 @@
 name: V22.4 engineered molecular screening
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/engineered-molecules.yml'
   workflow_dispatch:
 jobs:
   finite-field:

@@ -1,8 +1,5 @@
 name: Push-pull excited-state geometry screening
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/excited-point.yml'
   workflow_dispatch:
 jobs:
   scan:

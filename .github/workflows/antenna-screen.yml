@@ -1,8 +1,5 @@
 name: Molecular antenna screening
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/antenna-screen.yml'
   workflow_dispatch:
 jobs:
   antenna:

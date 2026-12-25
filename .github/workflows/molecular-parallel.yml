@@ -1,9 +1,5 @@
 name: Molecular parallel screening
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/molecular-parallel.yml'
-      - 'simulation/molecular_screen.py'
   workflow_dispatch:
 jobs:
   chemistry:

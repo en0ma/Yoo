@@ -1,8 +1,5 @@
 name: Inverse design paired-state RCWA
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/inverse-design.yml'
   workflow_dispatch:
 jobs:
   optimize:

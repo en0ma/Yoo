@@ -1,9 +1,5 @@
 name: Resonant hybrid RCWA
 on:
-  pull_request:
-    paths:
-      - simulation/resonant_hybrid.py
-      - .github/workflows/resonant-hybrid.yml
   workflow_dispatch:
 jobs:
   screen:

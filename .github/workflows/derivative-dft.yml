@@ -1,8 +1,5 @@
 name: Derivative DFT energy screening
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/derivative-dft.yml'
   workflow_dispatch:
 jobs:
   reference:

@@ -1,10 +1,5 @@
 name: Angular resonance screening
 on:
-  pull_request:
-    paths:
-      - 'simulation/angular_resonance.py'
-      - 'simulation/weak_resonance.py'
-      - '.github/workflows/angular-resonance.yml'
   workflow_dispatch:
 jobs:
   rcwa:

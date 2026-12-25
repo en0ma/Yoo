@@ -1,8 +1,5 @@
 name: Nonlocal inverse design RCWA
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/nonlocal-inverse.yml'
   workflow_dispatch:
 jobs:
   optimize:

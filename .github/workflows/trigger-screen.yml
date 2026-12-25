@@ -1,11 +1,5 @@
 name: Subwavelength trigger screening
 on:
-  pull_request:
-    paths:
-      - 'simulation/subwavelength_trigger.py'
-      - 'simulation/trigger_summary.py'
-      - 'simulation/trigger_fdtd.py'
-      - '.github/workflows/trigger-screen.yml'
   workflow_dispatch:
 jobs:
   screen:

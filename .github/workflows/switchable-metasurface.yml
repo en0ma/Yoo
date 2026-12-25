@@ -1,8 +1,5 @@
 name: Switchable metasurface RCWA
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/switchable-metasurface.yml'
   workflow_dispatch:
 jobs:
   screen:

@@ -1,9 +1,5 @@
 name: Resonator host absorption RCWA
 on:
-  pull_request:
-    paths:
-      - simulation/resonator_host_absorption.py
-      - .github/workflows/resonator-host-absorption.yml
   workflow_dispatch:
 jobs:
   screen:

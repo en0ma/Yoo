@@ -1,8 +1,5 @@
 name: Cooperative nonlinear FEM
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/cooperative-fem.yml'
   workflow_dispatch:
 jobs:
   phase-field:

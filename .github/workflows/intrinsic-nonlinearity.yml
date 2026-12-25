@@ -1,8 +1,5 @@
 name: Intrinsic electronic nonlinearity
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/intrinsic-nonlinearity.yml'
   workflow_dispatch:
 jobs:
   finite-field:

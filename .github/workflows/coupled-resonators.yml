@@ -1,9 +1,5 @@
 name: Coupled resonator RCWA
 on:
-  pull_request:
-    paths:
-      - simulation/coupled_resonators.py
-      - .github/workflows/coupled-resonators.yml
   workflow_dispatch:
 jobs:
   screen:

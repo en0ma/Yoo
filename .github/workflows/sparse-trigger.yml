@@ -1,12 +1,5 @@
 name: Sparse trigger screening
 on:
-  pull_request:
-    paths:
-      - 'simulation/sparse_trigger.py'
-      - 'simulation/sparse_photon_bound.py'
-      - 'simulation/cooperative_selectivity.py'
-      - 'simulation/nonlinear_selectivity.py'
-      - '.github/workflows/sparse-trigger.yml'
   workflow_dispatch:
 jobs:
   screen:

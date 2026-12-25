@@ -1,9 +1,5 @@
 name: Subwave resonator RCWA
 on:
-  pull_request:
-    paths:
-      - simulation/subwave_resonators.py
-      - .github/workflows/subwave-resonators.yml
   workflow_dispatch:
 jobs:
   screen:

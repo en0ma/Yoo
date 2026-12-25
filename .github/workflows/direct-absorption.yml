@@ -1,9 +1,5 @@
 name: Direct absorption validation
 on:
-  pull_request:
-    paths:
-      - 'simulation/direct_absorption.py'
-      - '.github/workflows/direct-absorption.yml'
   workflow_dispatch:
 jobs:
   absorption:

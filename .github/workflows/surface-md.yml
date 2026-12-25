@@ -1,8 +1,5 @@
 name: Surface molecular dynamics benchmark
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/surface-md.yml'
   workflow_dispatch:
 jobs:
   benchmark:

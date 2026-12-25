@@ -1,8 +1,5 @@
 name: Isomer energy screening
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/isomer-energy.yml'
   workflow_dispatch:
 jobs:
   isomers:
