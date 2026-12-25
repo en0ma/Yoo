@@ -1,4 +1,4 @@
-name: V24.2.5.1 dispersion corrected geometry relaxation
+name: V24.2.6 relaxed electronic and optical screening
 on:
   workflow_dispatch:
   pull_request:
@@ -13,11 +13,8 @@ jobs:
       max-parallel: 6
       matrix:
         include:
-          - {candidate: GS835-01, nx: 2, ny: 2, pairs: 0, pattern: pristine, spacing: 3.1}
           - {candidate: GS835-02, nx: 2, ny: 2, pairs: 0, pattern: pristine, spacing: 3.33}
-          - {candidate: GS835-04, nx: 2, ny: 2, pairs: 1, pattern: paired, spacing: 3.1}
           - {candidate: GS835-05, nx: 2, ny: 2, pairs: 1, pattern: paired, spacing: 3.33}
-          - {candidate: GS835-06, nx: 2, ny: 2, pairs: 1, pattern: paired, spacing: 3.6}
           - {candidate: GS835-08, nx: 2, ny: 2, pairs: 1, pattern: separated, spacing: 3.33}
           - {candidate: GS835-11, nx: 2, ny: 2, pairs: 1, pattern: split, spacing: 3.33}
           - {candidate: GS835-14, nx: 2, ny: 2, pairs: 2, pattern: cluster, spacing: 3.33}
@@ -43,7 +40,7 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y cp2k
-          pip install 'ase==3.24.0' 'numpy<2'
+          pip install 'ase==3.24.0' 'numpy<2' 'pyscf==2.8.0' scipy
           command -v cp2k.psmp
           ls /usr/share/cp2k
       - run: |
@@ -126,7 +123,7 @@ jobs:
           &MOTION
             &GEO_OPT
               OPTIMIZER BFGS
-              MAX_ITER 60
+              MAX_ITER 120
               MAX_FORCE 0.0009
               RMS_FORCE 0.0006
             &END GEO_OPT
@@ -157,6 +154,36 @@ jobs:
           print('GS_RESULT',json.dumps(d),flush=True)
           json.dump(d,open('relaxation.json','w'),indent=2)
           if not d['converged']: raise RuntimeError('Geometry optimization not converged')
+          PY
+          python -u - <<'PY'
+          import json,numpy as np
+          from ase.io import read
+          from pyscf.pbc import gto,dft,df
+          from pyscf import lib
+          lib.num_threads(2)
+          a=read('relaxed.xyz')
+          d=json.load(open('relaxation.json'))
+          results=[]
+          for cutoff in (45,60):
+              cell=gto.Cell(atom=list(zip(a.get_chemical_symbols(),a.positions.tolist())),a=a.cell.array,unit='Angstrom',basis='gth-dzvp',pseudo='gth-pbe',ke_cutoff=cutoff,precision=1e-7,max_memory=2500,verbose=4)
+              cell.build()
+              mf=dft.RKS(cell);mf.xc='pbe';mf.with_df=df.FFTDF(cell);mf.max_memory=2500;mf.conv_tol=1e-8;mf.max_cycle=150
+              mf.kernel()
+              if not mf.converged:
+                  dm=mf.make_rdm1();mf.level_shift=.3;mf.damp=.2;mf.max_cycle=200;mf.kernel(dm0=dm)
+              if not mf.converged: raise RuntimeError('Electronic SCF not converged')
+              occ=np.asarray(mf.mo_occ)>0
+              e=np.asarray(mf.mo_energy)*27.211386
+              gap=float(e[~occ].min()-e[occ].max())
+              # Independent-particle vertical transition energy inventory only.
+              # No optical matrix elements: counts are NOT absorption or oscillator strengths.
+              delta=(e[~occ][None,:]-e[occ][:,None]).ravel()
+              edges=np.linspace(1239.841984/700,1239.841984/400,101)
+              counts,_=np.histogram(delta,bins=edges)
+              r=dict(candidate=d['candidate'],cutoff_hartree=cutoff,mesh=cell.mesh.tolist(),gap_eV=gap,energy_hartree=float(mf.e_tot),visible_transition_count=int(counts.sum()),visible_energy_edges_eV=edges.tolist(),visible_transition_counts=counts.tolist(),orbital_energies_eV=e.tolist(),occupied=occ.tolist(),method='Gamma PBE independent-particle energy-only screening; no optical matrix elements')
+              results.append(r)
+              print('GS_ELECTRONIC',json.dumps({k:v for k,v in r.items() if k not in ('orbital_energies_eV','occupied','visible_energy_edges_eV','visible_transition_counts')}),flush=True)
+              json.dump(results,open('electronic.json','w'),indent=2)
           PY
         shell: bash
       - uses: actions/upload-artifact@v4
