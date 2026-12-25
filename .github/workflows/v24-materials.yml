@@ -1,193 +1,124 @@
-name: V24.2.6 relaxed electronic and optical screening
+name: V24.2.7 structural audit and electronic convergence
 on:
   workflow_dispatch:
   pull_request:
     paths:
       - '.github/workflows/v24-materials.yml'
+permissions:
+  contents: read
+  actions: read
 jobs:
-  screen:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'ase==3.24.0' 'numpy<2' scipy
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51754655025
+          pattern: GS835-*
+          path: prior
+      - run: |
+          mkdir -p results
+          python -u - <<'PY' | tee results/audit.log
+          import json, numpy as np
+          from ase.io import read
+          from scipy.optimize import linear_sum_assignment
+          from itertools import product
+          from pathlib import Path
+          def match(a,b):
+              assert np.allclose(a.cell.array,b.cell.array)
+              x=a.get_scaled_positions(); y=b.get_scaled_positions()
+              sa=np.array(a.get_chemical_symbols()); sb=np.array(b.get_chemical_symbols())
+              best=(float('inf'),None)
+              for signs in product((-1,1),repeat=3):
+                  q=y*np.array(signs)
+                  for j in np.where(sb==sa[0])[0]:
+                      delta=x[:,None,:]-(q[None,:,:]+x[0]-q[j])
+                      delta-=np.rint(delta)
+                      dist=np.linalg.norm(delta@a.cell.array,axis=2)
+                      cost=dist**2+1e6*(sa[:,None]!=sb[None,:])
+                      i,k=linear_sum_assignment(cost)
+                      rms=float(np.sqrt(cost[i,k].mean()))
+                      if rms<best[0]: best=(rms,float(dist[i,k].max()))
+              return dict(rms_A=best[0],max_A=best[1])
+          out={}
+          for filename in ('structure.xyz','relaxed.xyz'):
+              out[filename]=match(read('prior/GS835-14/'+filename),read('prior/GS835-17/'+filename))
+          for p in sorted(Path('prior').glob('*/relaxed.xyz')):
+              a=read(p); n=len(a)//2
+              dist=a.get_all_distances(mic=True)[:n,n:]
+              out[p.parent.name]=dict(min_interlayer_A=float(dist.min()),layer_z_std_A=[float(a.positions[:n,2].std()),float(a.positions[n:,2].std())])
+          print('GS_AUDIT',json.dumps(out))
+          json.dump(out,open('results/audit.json','w'),indent=2)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: structural-audit
+          path: results/
+  convergence:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
       fail-fast: false
       max-parallel: 6
       matrix:
-        include:
-          - {candidate: GS835-02, nx: 2, ny: 2, pairs: 0, pattern: pristine, spacing: 3.33}
-          - {candidate: GS835-05, nx: 2, ny: 2, pairs: 1, pattern: paired, spacing: 3.33}
-          - {candidate: GS835-08, nx: 2, ny: 2, pairs: 1, pattern: separated, spacing: 3.33}
-          - {candidate: GS835-11, nx: 2, ny: 2, pairs: 1, pattern: split, spacing: 3.33}
-          - {candidate: GS835-14, nx: 2, ny: 2, pairs: 2, pattern: cluster, spacing: 3.33}
-          - {candidate: GS835-17, nx: 2, ny: 2, pairs: 2, pattern: distributed, spacing: 3.33}
-          - {candidate: GS835-20, nx: 2, ny: 3, pairs: 0, pattern: pristine, spacing: 3.33}
-          - {candidate: GS835-23, nx: 2, ny: 3, pairs: 1, pattern: paired, spacing: 3.33}
+        candidate: [GS835-02, GS835-14, GS835-17, GS835-20, GS835-23]
+        mesh: ['1,1,1', '2,2,1', '3,3,1']
+        exclude:
+          - {candidate: GS835-23, mesh: '3,3,1'}
     env:
       OMP_NUM_THREADS: '2'
       OPENBLAS_NUM_THREADS: '2'
       MKL_NUM_THREADS: '2'
       CANDIDATE: ${{ matrix.candidate }}
-      NX: ${{ matrix.nx }}
-      NY: ${{ matrix.ny }}
-      PAIRS: ${{ matrix.pairs }}
-      PATTERN: ${{ matrix.pattern }}
-      SPACING: ${{ matrix.spacing }}
-      CUTOFF: '45'
+      KMESH: ${{ matrix.mesh }}
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: |
-          sudo apt-get update
-          sudo apt-get install -y cp2k
-          pip install 'ase==3.24.0' 'numpy<2' 'pyscf==2.8.0' scipy
-          command -v cp2k.psmp
-          ls /usr/share/cp2k
+      - run: pip install 'ase==3.24.0' 'numpy<2' 'pyscf==2.8.0' scipy
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51754655025
+          name: ${{ matrix.candidate }}
+          path: prior
       - run: |
           set -o pipefail
           mkdir -p results
-          python -u - <<'PY' | tee results/screen.log
-          import os, json, numpy as np, ase
-          from ase import Atoms
-          from ase.io import write
-          from itertools import product
-          nx=int(os.environ['NX']); ny=int(os.environ['NY'])
-          n=int(os.environ['PAIRS']); pattern=os.environ['PATTERN']; spacing=float(os.environ['SPACING'])
-          b=1.45; ax=3*b; ay=np.sqrt(3)*b; sy=[];pos=[]
-          for layer,z in enumerate([5,5+spacing]):
-              for i,j in product(range(nx),range(ny)):
-                  for symbol,x,y in [('B',0,0),('N',b,0),('B',1.5*b,ay/2),('N',2.5*b,ay/2)]:
-                      sy.append(symbol if layer==0 else ('N' if symbol=='B' else 'B'))
-                      pos.append([x+i*ax,y+j*ay,z])
-          layer_size=4*nx*ny
-          indices={'pristine':[], 'paired':[0,1], 'separated':[0,layer_size-1], 'split':[0,layer_size], 'cluster':[0,1,2,3], 'distributed':[0,1,layer_size-2,layer_size-1]}[pattern]
-          assert len(indices)==2*n and len(set(indices))==2*n
-          assert sum(sy[i]=='B' for i in indices)==n and sum(sy[i]=='N' for i in indices)==n
-          for i in indices: sy[i]='C'
-          a=Atoms(sy,positions=pos,cell=[nx*ax,ny*ay,20],pbc=True)
-          print('GS_DESIGN',nx,ny,pattern,spacing,indices,flush=True)
-          write('results/structure.xyz',a,format='extxyz')
-          distances=a.get_all_distances(mic=bool(a.pbc.any()));np.fill_diagonal(distances,np.inf)
-          assert distances.min()>0.8
-          coords='\n'.join(f'{symbol} {x:.10f} {y:.10f} {z:.10f}' for symbol,(x,y,z) in zip(a.get_chemical_symbols(),a.positions))
-          kinds='\n'.join(f'&KIND {symbol}\n BASIS_SET DZVP-MOLOPT-SR-GTH\n POTENTIAL GTH-PBE\n&END KIND' for symbol in sorted(set(sy)))
-          inp=f"""&GLOBAL
-            PROJECT relax
-            RUN_TYPE GEO_OPT
-            PRINT_LEVEL MEDIUM
-          &END GLOBAL
-          &FORCE_EVAL
-            METHOD Quickstep
-            &DFT
-              BASIS_SET_FILE_NAME /usr/share/cp2k/BASIS_MOLOPT
-              POTENTIAL_FILE_NAME /usr/share/cp2k/GTH_POTENTIALS
-              &MGRID
-                CUTOFF 500
-                REL_CUTOFF 60
-              &END MGRID
-              &SCF
-                EPS_SCF 1.0E-7
-                MAX_SCF 150
-                &DIAGONALIZATION
-                &END
-                &MIXING
-                  METHOD BROYDEN_MIXING
-                  ALPHA 0.2
-                &END
-              &END SCF
-              &XC
-                &XC_FUNCTIONAL PBE
-                &END XC_FUNCTIONAL
-                &VDW_POTENTIAL
-                  POTENTIAL_TYPE PAIR_POTENTIAL
-                  &PAIR_POTENTIAL
-                    TYPE DFTD3(BJ)
-                    PARAMETER_FILE_NAME /usr/share/cp2k/dftd3.dat
-                    REFERENCE_FUNCTIONAL PBE
-                    R_CUTOFF 15
-                  &END PAIR_POTENTIAL
-                &END VDW_POTENTIAL
-              &END XC
-            &END DFT
-            &SUBSYS
-              &CELL
-                ABC {nx*ax} {ny*ay} 20
-                PERIODIC XYZ
-              &END CELL
-              &COORD
-          {coords}
-              &END COORD
-          {kinds}
-            &END SUBSYS
-          &END FORCE_EVAL
-          &MOTION
-            &GEO_OPT
-              OPTIMIZER BFGS
-              MAX_ITER 120
-              MAX_FORCE 0.0009
-              RMS_FORCE 0.0006
-            &END GEO_OPT
-            &PRINT
-              &TRAJECTORY
-                FORMAT XYZ
-              &END TRAJECTORY
-            &END PRINT
-          &END MOTION
-          """
-          open('results/relax.inp','w').write(inp)
-          json.dump(dict(candidate=os.environ['CANDIDATE'],formula=a.get_chemical_formula(),pattern=pattern,initial_spacing=spacing,layer_size=layer_size),open('results/design.json','w'))
-          PY
-          cd results
-          cp2k.psmp -i relax.inp -o relax.out
-          python -u - <<'PY'
-          import json,re,numpy as np
-          from ase.io import read,write
-          d=json.load(open('design.json'))
-          log=open('relax.out').read()
-          frames=read('relax-pos-1.xyz',index=':')
-          a=frames[-1]; initial=read('structure.xyz')
-          a.set_cell(initial.cell);a.set_pbc(True)
-          write('relaxed.xyz',a,format='extxyz')
-          n=d['layer_size']
-          energies=[line.split()[-1] for line in log.splitlines() if line.strip().startswith('ENERGY|')]
-          d.update(converged='GEOMETRY OPTIMIZATION COMPLETED' in log,frames=len(frames),final_spacing=float(abs(a.positions[n:,2].mean()-a.positions[:n,2].mean())),initial_energy_hartree=float(energies[0]) if energies else None,final_energy_hartree=float(energies[-1]) if energies else None,method='CP2K PBE-D3(BJ) fixed cell Gamma')
-          print('GS_RESULT',json.dumps(d),flush=True)
-          json.dump(d,open('relaxation.json','w'),indent=2)
-          if not d['converged']: raise RuntimeError('Geometry optimization not converged')
-          PY
-          python -u - <<'PY'
-          import json,numpy as np
+          python -u - <<'PY' | tee results/electronic.log
+          import os,json,numpy as np
           from ase.io import read
           from pyscf.pbc import gto,dft,df
           from pyscf import lib
           lib.num_threads(2)
-          a=read('relaxed.xyz')
-          d=json.load(open('relaxation.json'))
-          results=[]
-          for cutoff in (45,60):
-              cell=gto.Cell(atom=list(zip(a.get_chemical_symbols(),a.positions.tolist())),a=a.cell.array,unit='Angstrom',basis='gth-dzvp',pseudo='gth-pbe',ke_cutoff=cutoff,precision=1e-7,max_memory=2500,verbose=4)
-              cell.build()
-              mf=dft.RKS(cell);mf.xc='pbe';mf.with_df=df.FFTDF(cell);mf.max_memory=2500;mf.conv_tol=1e-8;mf.max_cycle=150
-              mf.kernel()
-              if not mf.converged:
-                  dm=mf.make_rdm1();mf.level_shift=.3;mf.damp=.2;mf.max_cycle=200;mf.kernel(dm0=dm)
-              if not mf.converged: raise RuntimeError('Electronic SCF not converged')
-              occ=np.asarray(mf.mo_occ)>0
-              e=np.asarray(mf.mo_energy)*27.211386
-              gap=float(e[~occ].min()-e[occ].max())
-              # Independent-particle vertical transition energy inventory only.
-              # No optical matrix elements: counts are NOT absorption or oscillator strengths.
-              delta=(e[~occ][None,:]-e[occ][:,None]).ravel()
-              edges=np.linspace(1239.841984/700,1239.841984/400,101)
-              counts,_=np.histogram(delta,bins=edges)
-              r=dict(candidate=d['candidate'],cutoff_hartree=cutoff,mesh=cell.mesh.tolist(),gap_eV=gap,energy_hartree=float(mf.e_tot),visible_transition_count=int(counts.sum()),visible_energy_edges_eV=edges.tolist(),visible_transition_counts=counts.tolist(),orbital_energies_eV=e.tolist(),occupied=occ.tolist(),method='Gamma PBE independent-particle energy-only screening; no optical matrix elements')
-              results.append(r)
-              print('GS_ELECTRONIC',json.dumps({k:v for k,v in r.items() if k not in ('orbital_energies_eV','occupied','visible_energy_edges_eV','visible_transition_counts')}),flush=True)
-              json.dump(results,open('electronic.json','w'),indent=2)
+          a=read('prior/relaxed.xyz')
+          mesh=tuple(map(int,os.environ['KMESH'].split(',')))
+          cutoff=75 if mesh==(1,1,1) else 60
+          cell=gto.Cell(atom=list(zip(a.get_chemical_symbols(),a.positions.tolist())),a=a.cell.array,unit='Angstrom',basis='gth-dzvp',pseudo='gth-pbe',ke_cutoff=cutoff,precision=1e-7,max_memory=2500,verbose=4)
+          cell.build()
+          kpts=cell.make_kpts(mesh)
+          mf=dft.KRKS(cell,kpts); mf.xc='pbe'; mf.with_df=df.FFTDF(cell,kpts); mf.max_memory=2500; mf.conv_tol=1e-8; mf.max_cycle=150
+          mf.kernel()
+          if not mf.converged:
+              dm=mf.make_rdm1(); mf.level_shift=.3; mf.damp=.2; mf.max_cycle=200; mf.kernel(dm0=dm)
+          if not mf.converged: raise RuntimeError('Electronic SCF not converged')
+          e=np.asarray(mf.mo_energy)*27.211386
+          occ=np.asarray(mf.mo_occ)>0
+          vbm=float(e[occ].max()); cbm=float(e[~occ].min())
+          direct=[float(ek[~ok].min()-ek[ok].max()) for ek,ok in zip(e,occ)]
+          r=dict(candidate=os.environ['CANDIDATE'],kmesh=mesh,cutoff_hartree=cutoff,fft_mesh=cell.mesh.tolist(),gap_eV=cbm-vbm,min_sampled_direct_gap_eV=min(direct),direct_gaps_eV=direct,energy_hartree=float(mf.e_tot),method='PBE restricted periodic DFT; no optical matrix elements',source_run=51754655025)
+          print('GS_CONVERGENCE',json.dumps(r),flush=True)
+          r.update(orbital_energies_eV=e.tolist(),occupied=occ.tolist(),kpoints=kpts.tolist())
+          json.dump(r,open('results/electronic.json','w'),indent=2)
           PY
-        shell: bash
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ${{ matrix.candidate }}
+          name: ${{ matrix.candidate }}-k${{ matrix.mesh }}
           path: results/
