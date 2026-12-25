@@ -1,4 +1,4 @@
-name: V24.2.5 dispersion corrected geometry relaxation
+name: V24.2.5.1 dispersion corrected geometry relaxation
 on:
   workflow_dispatch:
   pull_request:
@@ -152,13 +152,7 @@ jobs:
           a.set_cell(initial.cell);a.set_pbc(True)
           write('relaxed.xyz',a,format='extxyz')
           n=d['layer_size']
-          energies=re.findall(r'ENERGY\\|.*?(-?\\d+\\.\\d+)\\s*        shell: bash
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: ${{ matrix.candidate }}
-          path: results/
-,log,re.M)
+          energies=[line.split()[-1] for line in log.splitlines() if line.strip().startswith('ENERGY|')]
           d.update(converged='GEOMETRY OPTIMIZATION COMPLETED' in log,frames=len(frames),final_spacing=float(abs(a.positions[n:,2].mean()-a.positions[:n,2].mean())),initial_energy_hartree=float(energies[0]) if energies else None,final_energy_hartree=float(energies[-1]) if energies else None,method='CP2K PBE-D3(BJ) fixed cell Gamma')
           print('GS_RESULT',json.dumps(d),flush=True)
           json.dump(d,open('relaxation.json','w'),indent=2)
