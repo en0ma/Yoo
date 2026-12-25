@@ -1,4 +1,4 @@
-name: V24.2.7 structural audit and electronic convergence
+name: V24.2.8 optical matrix elements and bonding audit
 on:
   workflow_dispatch:
   pull_request:
@@ -8,75 +8,64 @@ permissions:
   contents: read
   actions: read
 jobs:
-  audit:
+  bonding:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install 'ase==3.24.0' 'numpy<2' scipy
+      - run: pip install 'ase==3.24.0' 'numpy<2'
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
           run-id: 51754655025
-          pattern: GS835-*
+          name: GS835-11
           path: prior
       - run: |
+          set -o pipefail
           mkdir -p results
-          python -u - <<'PY' | tee results/audit.log
-          import json, numpy as np
+          python -u - <<'PY' | tee results/bonding.log
+          import json,numpy as np
           from ase.io import read
-          from scipy.optimize import linear_sum_assignment
-          from itertools import product
-          from pathlib import Path
-          def match(a,b):
-              assert np.allclose(a.cell.array,b.cell.array)
-              x=a.get_scaled_positions(); y=b.get_scaled_positions()
-              sa=np.array(a.get_chemical_symbols()); sb=np.array(b.get_chemical_symbols())
-              best=(float('inf'),None)
-              for signs in product((-1,1),repeat=3):
-                  q=y*np.array(signs)
-                  for j in np.where(sb==sa[0])[0]:
-                      delta=x[:,None,:]-(q[None,:,:]+x[0]-q[j])
-                      delta-=np.rint(delta)
-                      dist=np.linalg.norm(delta@a.cell.array,axis=2)
-                      cost=dist**2+1e6*(sa[:,None]!=sb[None,:])
-                      i,k=linear_sum_assignment(cost)
-                      rms=float(np.sqrt(cost[i,k].mean()))
-                      if rms<best[0]: best=(rms,float(dist[i,k].max()))
-              return dict(rms_A=best[0],max_A=best[1])
-          out={}
-          for filename in ('structure.xyz','relaxed.xyz'):
-              out[filename]=match(read('prior/GS835-14/'+filename),read('prior/GS835-17/'+filename))
-          for p in sorted(Path('prior').glob('*/relaxed.xyz')):
-              a=read(p); n=len(a)//2
-              dist=a.get_all_distances(mic=True)[:n,n:]
-              out[p.parent.name]=dict(min_interlayer_A=float(dist.min()),layer_z_std_A=[float(a.positions[:n,2].std()),float(a.positions[n:,2].std())])
-          print('GS_AUDIT',json.dumps(out))
-          json.dump(out,open('results/audit.json','w'),indent=2)
+          from ase.data import covalent_radii
+          a=read('prior/relaxed.xyz'); n=len(a)//2
+          d=a.get_all_distances(mic=True)
+          pairs=[]
+          for i in range(n):
+              for j in range(n,len(a)):
+                  ratio=float(d[i,j]/(covalent_radii[a.numbers[i]]+covalent_radii[a.numbers[j]]))
+                  if ratio<1.3:
+                      pairs.append(dict(i=i,j=j,symbols=[a[i].symbol,a[j].symbol],distance_A=float(d[i,j]),covalent_radius_ratio=ratio))
+          r=dict(candidate='GS835-11',short_interlayer_contacts=pairs,interpretation='Geometric bonding hypothesis only; no bond order or charge density evidence')
+          print('GS_BONDING',json.dumps(r))
+          json.dump(r,open('results/bonding.json','w'),indent=2)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: structural-audit
+          name: bonding-audit
           path: results/
-  convergence:
+  optical:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
       fail-fast: false
       max-parallel: 6
       matrix:
-        candidate: [GS835-02, GS835-14, GS835-17, GS835-20, GS835-23]
-        mesh: ['1,1,1', '2,2,1', '3,3,1']
-        exclude:
-          - {candidate: GS835-23, mesh: '3,3,1'}
+        include:
+          - {candidate: GS835-02, mesh: '3,3,1', cutoff: 60}
+          - {candidate: GS835-14, mesh: '3,3,1', cutoff: 60}
+          - {candidate: GS835-14, mesh: '3,3,1', cutoff: 75}
+          - {candidate: GS835-14, mesh: '4,4,1', cutoff: 60}
+          - {candidate: GS835-23, mesh: '3,3,1', cutoff: 60}
+          - {candidate: GS835-11, mesh: '3,3,1', cutoff: 60}
     env:
       OMP_NUM_THREADS: '2'
       OPENBLAS_NUM_THREADS: '2'
       MKL_NUM_THREADS: '2'
       CANDIDATE: ${{ matrix.candidate }}
       KMESH: ${{ matrix.mesh }}
+      CUTOFF: ${{ matrix.cutoff }}
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -99,7 +88,7 @@ jobs:
           lib.num_threads(2)
           a=read('prior/relaxed.xyz')
           mesh=tuple(map(int,os.environ['KMESH'].split(',')))
-          cutoff=75 if mesh==(1,1,1) else 60
+          cutoff=int(os.environ['CUTOFF'])
           cell=gto.Cell(atom=list(zip(a.get_chemical_symbols(),a.positions.tolist())),a=a.cell.array,unit='Angstrom',basis='gth-dzvp',pseudo='gth-pbe',ke_cutoff=cutoff,precision=1e-7,max_memory=2500,verbose=4)
           cell.build()
           kpts=cell.make_kpts(mesh)
@@ -116,9 +105,46 @@ jobs:
           print('GS_CONVERGENCE',json.dumps(r),flush=True)
           r.update(orbital_energies_eV=e.tolist(),occupied=occ.tolist(),kpoints=kpts.tolist())
           json.dump(r,open('results/electronic.json','w'),indent=2)
+          # Independent-particle optical response in atomic units.
+          # Canonical momentum approximation: omits nonlocal pseudopotential
+          # velocity correction, excitons, local fields and intraband response.
+          if cbm-vbm<=0: raise RuntimeError('Insulating response model invalid for nonpositive gap')
+          grad=np.asarray(cell.pbc_intor('int1e_ipovlp',comp=3,kpts=kpts))
+          assert grad.shape[0]==len(kpts) and grad.shape[1]==3
+          wavelength=np.arange(400.,701.,5.)
+          omega=1239.841984/wavelength/27.211386
+          area=np.linalg.norm(np.cross(cell.lattice_vectors()[0],cell.lattice_vectors()[1]))
+          volume=cell.vol
+          c=137.035999084
+          spectra=[]
+          for broadening in (0.05,0.10,0.20):
+              alpha=np.zeros((len(omega),3,3),complex)
+              eta=broadening/27.211386
+              for k,(ek,ok,C) in enumerate(zip(e/27.211386,occ,mf.mo_coeff)):
+                  delta=(ek[~ok][None,:]-ek[ok][:,None]).ravel()
+                  assert np.all(delta>0)
+                  p=np.array([(C[:,ok].conj().T@(-1j*g)@C[:,~ok]).ravel() for g in grad[k]])
+                  dip=p/delta[None,:]
+                  # Symmetric reciprocal response; spin degeneracy 2.
+                  strength=np.einsum('at,bt->tab',dip,dip.conj()).real
+                  kernel=delta[None,:]/(delta[None,:]**2-(omega[:,None]+1j*eta)**2)
+                  alpha+=4*np.einsum('wt,tab->wab',kernel,strength)/(area*len(kpts))
+              eps=np.eye(3)[None,:,:]+4*np.pi*alpha*area/volume
+              # Free-standing zero-thickness sheet, normal incidence.
+              # Evaluate full in-plane tensor for x/y input polarizations.
+              z=-1j*4*np.pi*omega[:,None,None]*alpha[:,:2,:2]/c
+              t=2*np.linalg.inv(2*np.eye(2)[None,:,:]+z)
+              refl=t-np.eye(2)[None,:,:]
+              T=np.sum(abs(t)**2,axis=1); R=np.sum(abs(refl)**2,axis=1); A=1-T-R
+              assert np.min(A)>-1e-8
+              rec=dict(broadening_eV=broadening,wavelength_nm=wavelength.tolist(),sheet_polarizability_bohr_real=alpha.real.tolist(),sheet_polarizability_bohr_imag=alpha.imag.tolist(),supercell_epsilon_real=eps.real.tolist(),supercell_epsilon_imag=eps.imag.tolist(),T=T.tolist(),R=R.tolist(),A=A.tolist())
+              spectra.append(rec)
+              print('GS_OPTICAL',json.dumps(dict(candidate=r['candidate'],kmesh=mesh,cutoff_hartree=cutoff,broadening_eV=broadening,min_T=float(T.min()),max_R=float(R.max()),max_A=float(A.max()),peak_absorption_nm=wavelength[np.argmax(A,axis=0)].tolist())),flush=True)
+          json.dump(dict(candidate=r['candidate'],kmesh=mesh,cutoff_hartree=cutoff,method='Independent particle canonical momentum approximation; free-standing sheet; linear response only; no nonlocal velocity correction or excitons',spectra=spectra),open('results/optical.json','w'),indent=2)
+
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ${{ matrix.candidate }}-k${{ matrix.mesh }}
+          name: ${{ matrix.candidate }}-k${{ matrix.mesh }}-cut${{ matrix.cutoff }}
           path: results/
