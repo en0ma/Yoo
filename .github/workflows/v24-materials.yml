@@ -1,4 +1,4 @@
-name: V24.3.1 nonlinear sheet targets and transition feasibility
+name: V24.3.2 fixed-nuclei response and architecture feasibility
 on:
   workflow_dispatch:
   pull_request:
@@ -41,27 +41,26 @@ jobs:
         with:
           name: nonlinear-targets
           path: results/
-  feasibility:
+  static_response:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
       fail-fast: false
       max-parallel: 6
       matrix:
+        candidate: [GS835-02, GS835-11, GS835-23, GS835-14]
+        axis: [0, 1]
+        repeat: [1]
         include:
-          - {candidate: GS835-02, mesh: '3,3,1', cutoff: 60}
-          - {candidate: GS835-11, mesh: '3,3,1', cutoff: 60}
-          - {candidate: GS835-11, mesh: '3,3,1', cutoff: 75}
-          - {candidate: GS835-11, mesh: '4,4,1', cutoff: 60}
-          - {candidate: GS835-23, mesh: '3,3,1', cutoff: 60}
-          - {candidate: GS835-14, mesh: '3,3,1', cutoff: 60}
+          - {candidate: GS835-11, axis: 0, repeat: 2}
+          - {candidate: GS835-02, axis: 0, repeat: 2}
     env:
       OMP_NUM_THREADS: '2'
       OPENBLAS_NUM_THREADS: '2'
       MKL_NUM_THREADS: '2'
       CANDIDATE: ${{ matrix.candidate }}
-      KMESH: ${{ matrix.mesh }}
-      CUTOFF: ${{ matrix.cutoff }}
+      AXIS: ${{ matrix.axis }}
+      REPEAT: ${{ matrix.repeat }}
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -76,111 +75,99 @@ jobs:
       - run: |
           set -o pipefail
           mkdir -p results
-          python -u - <<'PY' | tee results/electronic.log
+          python -u - <<'PY' | tee results/static.log
           import os,json,numpy as np
           from ase.io import read
-          from pyscf.pbc import gto,dft,df
-          from pyscf import lib
+          from pyscf import gto,dft,lib
           lib.num_threads(2)
           a=read('prior/relaxed.xyz')
-          mesh=tuple(map(int,os.environ['KMESH'].split(',')))
-          cutoff=int(os.environ['CUTOFF'])
-          cell=gto.Cell(atom=list(zip(a.get_chemical_symbols(),a.positions.tolist())),a=a.cell.array,unit='Angstrom',basis='gth-dzvp',pseudo='gth-pbe',ke_cutoff=cutoff,precision=1e-7,max_memory=2500,verbose=4)
-          cell.build()
-          kpts=cell.make_kpts(mesh)
-          mf=dft.KRKS(cell,kpts); mf.xc='pbe'; mf.with_df=df.FFTDF(cell,kpts); mf.max_memory=2500; mf.conv_tol=1e-8; mf.max_cycle=150
+          axis=int(os.environ['AXIS']); rep=int(os.environ['REPEAT'])
+          # Finite open-boundary fragment cut from periodic geometry.
+          # No edge passivation: diagnostic only, never a periodic bulk result.
+          a.wrap()
+          reps=[1,1,1]; reps[axis]=rep
+          a=a.repeat(reps)
+          pos=a.positions-a.positions.mean(axis=0)
+          mol=gto.M(atom=list(zip(a.get_chemical_symbols(),pos.tolist())),unit='Angstrom',basis='def2-svp',verbose=4,max_memory=2500)
+          mf=dft.RKS(mol).density_fit(); mf.xc='pbe'; mf.grids.level=3
+          mf.conv_tol=1e-11; mf.conv_tol_grad=1e-7; mf.max_cycle=150
+          h0=mf.get_hcore(); dip=mol.intor_symmetric('int1e_r',comp=3)[axis]
           mf.kernel()
-          if not mf.converged:
-              dm=mf.make_rdm1(); mf.level_shift=.3; mf.damp=.2; mf.max_cycle=200; mf.kernel(dm0=dm)
-          if not mf.converged: raise RuntimeError('Electronic SCF not converged')
-          e=np.asarray(mf.mo_energy)*27.211386
-          occ=np.asarray(mf.mo_occ)>0
-          vbm=float(e[occ].max()); cbm=float(e[~occ].min())
-          direct=[float(ek[~ok].min()-ek[ok].max()) for ek,ok in zip(e,occ)]
-          r=dict(candidate=os.environ['CANDIDATE'],kmesh=mesh,cutoff_hartree=cutoff,fft_mesh=cell.mesh.tolist(),gap_eV=cbm-vbm,min_sampled_direct_gap_eV=min(direct),direct_gaps_eV=direct,energy_hartree=float(mf.e_tot),method='PBE restricted periodic DFT; no optical matrix elements',source_run=51754655025)
-          print('GS_CONVERGENCE',json.dumps(r),flush=True)
-          r.update(orbital_energies_eV=e.tolist(),occupied=occ.tolist(),kpoints=kpts.tolist())
-          json.dump(r,open('results/electronic.json','w'),indent=2)
-          # Independent-particle optical response in atomic units.
-          # Canonical momentum approximation: omits nonlocal pseudopotential
-          # velocity correction, excitons, local fields and intraband response.
-          if cbm-vbm<=0: raise RuntimeError('Insulating response model invalid for nonpositive gap')
-          grad=np.asarray(cell.pbc_intor('int1e_ipovlp',comp=3,kpts=kpts))
-          assert grad.shape[0]==len(kpts) and grad.shape[1]==3
-          wavelength=np.arange(400.,701.,5.)
-          omega=1239.841984/wavelength/27.211386
-          area=np.linalg.norm(np.cross(cell.lattice_vectors()[0],cell.lattice_vectors()[1]))
-          volume=cell.vol
-          c=137.035999084
-          spectra=[]
-          for broadening in (0.05,0.10,0.20):
-              alpha=np.zeros((len(omega),3,3),complex)
-              eta=broadening/27.211386
-              for k,(ek,ok,C) in enumerate(zip(e/27.211386,occ,mf.mo_coeff)):
-                  delta=(ek[~ok][None,:]-ek[ok][:,None]).ravel()
-                  assert np.all(delta>0)
-                  p=np.array([(C[:,ok].conj().T@(-1j*g)@C[:,~ok]).ravel() for g in grad[k]])
-                  dip=p/delta[None,:]
-                  # Symmetric reciprocal response; spin degeneracy 2.
-                  strength=np.einsum('at,bt->tab',dip,dip.conj()).real
-                  kernel=delta[None,:]/(delta[None,:]**2-(omega[:,None]+1j*eta)**2)
-                  alpha+=4*np.einsum('wt,tab->wab',kernel,strength)/(area*len(kpts))
-              eps=np.eye(3)[None,:,:]+4*np.pi*alpha*area/volume
-              # Free-standing zero-thickness sheet, normal incidence.
-              # Evaluate full in-plane tensor for x/y input polarizations.
-              z=-1j*4*np.pi*omega[:,None,None]*alpha[:,:2,:2]/c
-              t=2*np.linalg.inv(2*np.eye(2)[None,:,:]+z)
-              refl=t-np.eye(2)[None,:,:]
-              T=np.sum(abs(t)**2,axis=1); R=np.sum(abs(refl)**2,axis=1); A=1-T-R
-              assert np.min(A)>-1e-8
-              rec=dict(broadening_eV=broadening,wavelength_nm=wavelength.tolist(),sheet_polarizability_bohr_real=alpha.real.tolist(),sheet_polarizability_bohr_imag=alpha.imag.tolist(),supercell_epsilon_real=eps.real.tolist(),supercell_epsilon_imag=eps.imag.tolist(),T=T.tolist(),R=R.tolist(),A=A.tolist())
-              spectra.append(rec)
-              print('GS_OPTICAL',json.dumps(dict(candidate=r['candidate'],kmesh=mesh,cutoff_hartree=cutoff,broadening_eV=broadening,min_T=float(T.min()),max_R=float(R.max()),max_A=float(A.max()),peak_absorption_nm=wavelength[np.argmax(A,axis=0)].tolist())),flush=True)
-          json.dump(dict(candidate=r['candidate'],kmesh=mesh,cutoff_hartree=cutoff,method='Independent particle canonical momentum approximation; free-standing sheet; linear response only; no nonlocal velocity correction or excitons',spectra=spectra),open('results/optical.json','w'),indent=2)
-          # Diagnostic independent two-level saturation model, NOT full chi(3).
-          # Each vertical transition is treated independently; shared populations,
-          # interband coherences, intraband terms and many-body effects are omitted.
-          # T1 is hypothetical; T2 follows the assumed homogeneous linewidth.
-          eps0=8.8541878128e-12; csi=299792458.; hbar=1.054571817e-34
-          qe=1.602176634e-19; bohr=5.29177210903e-11; Eh=27.211386*qe
-          records=[]
-          for axis in (0,1):
-              transitions=[]
-              for k,(ek,ok,C) in enumerate(zip(e/27.211386,occ,mf.mo_coeff)):
-                  delta=(ek[~ok][None,:]-ek[ok][:,None]).ravel()
-                  p=(C[:,ok].conj().T@(-1j*grad[k,axis])@C[:,~ok]).ravel()
-                  mu2=abs(p/delta)**2*(qe*bohr)**2
-                  transitions.append((delta*Eh,mu2))
-              de=np.concatenate([v[0] for v in transitions])
-              mu2=np.concatenate([v[1] for v in transitions])
-              for lam in (450.,550.,650.):
-                  photon=1239.841984/lam*qe
-                  k0=2*np.pi/(lam*1e-9)
-                  for width in (.05,.1,.2):
-                      T2=hbar/(width*qe)
-                      det=(de-photon)/hbar
-                      # Near-resonant rotating-wave sheet response, SI metres.
-                      weight=2/(len(kpts)*area*bohr**2*eps0)
-                      linear=weight*mu2/(de-photon-1j*hbar/T2)
-                      for T1 in (1e-12,1e-9,1e-6):
-                          sat=mu2*T1*T2/hbar**2/(1+(det*T2)**2)
-                          # chi(E)=chi0 + b E^2; effective fundamental chi3=4b/3.
-                          b=-np.sum(linear*sat)
-                          chi3=4*b/3
-                          I=10/300
-                          required=2/(k0*.75*(.5*2*I/(eps0*csi)))
-                          E2=2*I/(eps0*csi)
-                          rec=dict(candidate=r['candidate'],axis=axis,wavelength_nm=lam,width_eV=width,T1_s=T1,chi3_real_m3_V2=float(chi3.real),chi3_imag_m3_V2=float(chi3.imag),required_lossless_chi3_m3_V2=float(required),real_magnitude_ratio=float(abs(chi3.real)/required),max_saturation_at_10lux=float(np.max(sat*E2)))
-                          records.append(rec)
-          json.dump(records,open('results/saturation_proxy.json','w'),indent=2)
-          best=max(records,key=lambda x:x['real_magnitude_ratio'])
-          print('GS_NONLINEAR_PROXY',json.dumps(best),flush=True)
-          print('GS_PROXY_NOTE hypothetical population saturation only; not intrinsic fixed-population Kerr susceptibility or proof of reflection',flush=True)
-
-
+          if not mf.converged: raise RuntimeError('Zero-field SCF failed')
+          dm0=mf.make_rdm1()
+          gap=float((mf.mo_energy[mf.mo_occ==0].min()-mf.mo_energy[mf.mo_occ>0].max())*27.211386)
+          # Electronic energy derivative: H=H0+F*r, mu=-dE/dF.
+          # Fixed nuclei contribute only a linear term to total energy.
+          fields=np.array([0.,.00025,-.00025,.0005,-.0005,.001,-.001,.002,-.002])
+          rows=[]
+          for f in fields:
+              mf.get_hcore=lambda *args,f=f: h0+f*dip
+              energy=mf.kernel(dm0=dm0)
+              if not mf.converged:
+                  mf.level_shift=.3; mf.damp=.2
+                  energy=mf.kernel(dm0=dm0)
+                  mf.level_shift=0; mf.damp=0
+              if not mf.converged: raise RuntimeError('Finite-field SCF failed')
+              dm=mf.make_rdm1()
+              mu=float(-np.einsum('ij,ji',dm,dip)+np.dot(mol.atom_charges(),mol.atom_coords()[:,axis]))
+              rows.append(dict(field_au=float(f),energy_Ha=float(energy),dipole_au=mu))
+              print('GS_FIELD',json.dumps(rows[-1]),flush=True)
+          fits=[]
+          # Odd part cancels permanent dipole and even-order response.
+          for limit in (.001,.002):
+              positive=np.array([f for f in fields if 0<f<=limit])
+              lookup={r['field_au']:r['dipole_au'] for r in rows}
+              odd=np.array([(lookup[f]-lookup[-f])/2 for f in positive])
+              scale=limit
+              X=np.column_stack([positive/scale,(positive/scale)**3])
+              coef=np.linalg.lstsq(X,odd,rcond=None)[0]
+              alpha=coef[0]/scale; gamma=6*coef[1]/scale**3
+              # p=alpha F+gamma F^3/6; sheet P=p/area.
+              area=np.linalg.norm(np.cross(a.cell.array[0],a.cell.array[1]))*1e-20
+              eps0=8.8541878128e-12; au_dip=1.602176634e-19*5.29177210903e-11; au_field=5.14220674763e11
+              chi3=gamma*au_dip/(6*eps0*area*au_field**3)
+              fits.append(dict(limit_au=limit,alpha_au=float(alpha),gamma_au=float(gamma),static_sheet_proxy_m3_V2=float(chi3),fit_residual_au=float(np.linalg.norm(X@coef-odd))))
+          r=dict(candidate=os.environ['CANDIDATE'],axis=axis,repeat=rep,atoms=len(a),gap_eV=gap,method='Unpassivated finite fragment PBE/def2-SVP fixed nuclei; static response only; edge and size artifacts possible',fits=fits)
+          print('GS_STATIC',json.dumps(r),flush=True)
+          json.dump(dict(summary=r,fields=rows),open('results/static.json','w'),indent=2)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ${{ matrix.candidate }}-k${{ matrix.mesh }}-cut${{ matrix.cutoff }}
+          name: static-${{ matrix.candidate }}-a${{ matrix.axis }}-r${{ matrix.repeat }}
+          path: results/
+  architecture:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/architecture.log
+          import json,math
+          target=1.858840991021433e-8
+          rows=[]
+          # Optimistic perturbative reciprocal mode overlap scales as |E/Einc|^4.
+          # Not a realizable device prediction; ignores loss and bandwidth.
+          for chi in (1e-22,1e-20,1e-18,1e-16,1e-14):
+              for layers in (1,10,100,1000):
+                  g=(target/(chi*layers))**.25
+                  rows.append(dict(sheet_chi3=chi,layers=layers,required_field_amplitude_enhancement=g,required_intensity_enhancement=g*g))
+          # Scalar instantaneous cubic response to two distinct frequencies:
+          # weak probe sees cross-phase coefficient 2x pump self-phase coefficient.
+          # Same spatial mode, polarization and nondispersive chi3 only.
+          cross=[]
+          for R in (.1,.25,.5):
+              q=2*math.sqrt(R/(1-R))
+              probe_R=(2*q)**2/(4+(2*q)**2)
+              cross.append(dict(pump_R=R,weak_probe_R=probe_R,weak_probe_T=1-probe_R))
+          print('GS_ENHANCEMENT',json.dumps(rows))
+          print('GS_CROSS_PHASE',json.dumps(cross))
+          json.dump(dict(enhancement=rows,cross_phase=cross,limitations='Idealized scalar co-polarized same-mode instantaneous response; not universal for angularly selective or dispersive structures'),open('results/architecture.json','w'),indent=2)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: architecture-feasibility
           path: results/
