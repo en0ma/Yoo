@@ -1,4 +1,4 @@
-name: V27.8 stochastic collective domain photon statistics
+name: V27.9 stochastic inverse lifetime and energy audit
 on:
   workflow_dispatch:
   pull_request:
@@ -1285,4 +1285,63 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v278-stochastic
+          path: results/
+  stochastic_inverse:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/inverse.log
+          import numpy as np
+          from scipy.special import j1
+          import math,json,itertools
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          N=1.3e20; w=2*np.pi*c/(np.arange(450,651,2)*1e-9)
+          def alpha(E):
+              return e*e*16/(me*eps)/((E*e/hb)**2-w*w-1j*.02*e/hb*w)
+          a,b=alpha(15.),alpha(1.5)
+          def spec(s,Y=1.):
+              t=2*Y/(2*Y-1j*w/c*N*s)
+              T=abs(t)**2; R=abs(t-1)**2; A=1-T-R
+              assert min(A)>=-1e-9
+              return T,R,np.maximum(A,0)
+          cold,hot=spec(a),spec(b)
+          def probability(r0,r1,tau):
+              z=r1*tau
+              if z>700: return 1.
+              odds=r0*tau*(math.expm1(z)/z if z else 1.)
+              return odds/(1+odds)
+          rows=[]
+          for L,z,angle in itertools.product((.7e-6,1e-6,10e-6,100e-6,1e-3),(.1,.3,1.,2.,3.,4.,5.,6.,8.,10.,15.,20.),(0.,.01,.1,1.,5.,15.,45.,75.)):
+              area=math.pi*L*L
+              r0,r1=[float(area*10/300*np.mean(s[2]/(hb*w))) for s in (cold,hot)]
+              tau=z/r1
+              pw,pb=probability(r0/100,r1/100,tau),probability(r0,r1,tau)
+              Tw=(1-pw)*cold[0]+pw*hot[0]
+              Rb=(1-pb)*cold[1]+pb*hot[1]
+              Ab=(1-pb)*cold[2]+pb*hot[2]
+              q=w/c*math.sin(math.radians(angle))*L
+              overlap=np.ones_like(q); nz=q!=0; overlap[nz]=(2*j1(q[nz])/q[nz])**2
+              pc=spec(a,math.cos(math.radians(angle)))
+              ph=spec(a+overlap*(b-a),math.cos(math.radians(angle)))
+              Tp=(1-pb)*pc[0]+pb*ph[0]
+              Ap=(1-pb)*pc[2]+pb*ph[2]
+              sd=float(max(math.sqrt(pb*(1-pb))*abs(hot[1]-cold[1])))
+              A=float(max(max(Ab),max(Ap),max((1-pw)*cold[2]+pw*hot[2])))
+              optical=bool(min(Tw)>=.95 and min(Rb)>=.5 and min(Tp)>=.95 and A<=.02)
+              # Cold waiting time is a diagnostic, not a full switching time.
+              rows.append(dict(radius_m=L,sites=N*area,angle_deg=angle,hot_birth_lifetime=z,tau_s=tau,weak_probability=pw,bright_probability=pb,min_weak_T=float(min(Tw)),min_bright_R=float(min(Rb)),min_probe_T=float(min(Tp)),max_A=A,reflection_sd=sd,mean_cold_wait_s=1/r0,required_speed_m_s=L/tau,photon_energy_per_site_eV=hb*2*math.pi*c/550e-9/e/(N*area),optical_proxy=optical,joint_proxy=bool(optical and sd<=.05 and L/tau<=1e6 and 1/r0<=.01)))
+          passes=[r for r in rows if r['joint_proxy']]
+          summary=dict(count=len(rows),optical_passes=sum(r['optical_proxy'] for r in rows),joint_proxy_passes=len(passes),best=min(passes,key=lambda r:(r['angle_deg'],r['radius_m']),default=None),qualified=0)
+          print('GS_V279',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Binary domain birth-death model; modal overlap prescribed, not derived. Lifetime chosen by inverse hot-state birth rate. Cold waiting time is not switching time; no recovery or coherence validation. Single-domain instantaneous noise and illustrative transport threshold. Photon energy per site conditional on additive cost.'),open('results/inverse.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v279-stochastic-inverse
           path: results/
