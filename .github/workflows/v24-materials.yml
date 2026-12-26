@@ -1,4 +1,4 @@
-name: V28.3 dispersive interaction energy and optical modulation audit
+name: V28.4 cooperative critical correlation and thermal noise audit
 on:
   workflow_dispatch:
   pull_request:
@@ -1537,4 +1537,46 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v283-dispersive
+          path: results/
+  critical_correlations:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/critical.log
+          import math,itertools,json
+          kb=8.617333262e-5
+          N=1.3e20
+          # Exact zero-field 2D square-lattice Ising axial correlation
+          # length above Tc: xi/a = 1/(-2K-log(tanh(K))).
+          # A Gaussian fluctuation-response diagnostic is separate.
+          Kc=.5*math.log(1+math.sqrt(2))
+          rows=[]
+          for T,a,L,nd,U,delta in itertools.product((253.15,298.15,358.15),(.1e-9,.3e-9,1e-9),(10e-6,100e-6,1e-3),(1,15,100),(.01,.1,1.,10.),(1e-2,1e-4,1e-6,1e-8)):
+              K=Kc/(1+delta)
+              xi=a/(-2*K-math.log(math.tanh(K)))
+              J=K*kb*T
+              M=math.pi*L*L*N
+              # Optimistic uniform conjugate field from total interaction U*nd.
+              h=U*nd/M
+              # Finite-size critical scaling proxy, unit amplitude assumed.
+              # susceptibility per site in units of inverse kBT.
+              chi=min(xi/a,L/a)**1.75
+              # FDT: Var(mean order)=chi/M; cap not used to hide invalid regime.
+              sd=math.sqrt(chi/M)
+              response=chi*h/(kb*T)
+              linear_valid=response<=.1 and sd<=.1
+              rows.append(dict(T_K=T,pitch_m=a,radius_m=L,excitations=nd,interaction_eV=U,reduced_temperature=delta,J_eV=J,correlation_length_m=xi,domain_sites=M,field_eV=h,dimensionless_susceptibility_proxy=chi,linear_order_shift=response,order_sd=sd,linear_regime_proxy=linear_valid,correlation_proxy=xi>=L,noise_proxy=sd<=.05,required_T_offset_K=T*delta/(1+delta),qualified=False))
+          eligible=[r for r in rows if r['correlation_proxy'] and r['noise_proxy'] and r['linear_regime_proxy']]
+          summary=dict(count=len(rows),correlation_passes=sum(r['correlation_proxy'] for r in rows),correlation_noise_linear_passes=len(eligible),best_valid=max(eligible,key=lambda r:r['linear_order_shift'],default=None),qualified=0)
+          print('GS_V284',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Exact infinite square Ising zero-field axial correlation length above Tc; susceptibility finite-size scaling with assumed unit amplitude is only a proxy. Domain site density includes effective layers, not a solved multilayer Ising model. J retuned independently for each temperature; no fixed material thermal robustness. Linear response not valid for large shifts. No dynamics, optical mapping or source selectivity. No material qualification.'),open('results/critical.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v284-critical
           path: results/
