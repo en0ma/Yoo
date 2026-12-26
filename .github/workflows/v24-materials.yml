@@ -1,4 +1,4 @@
-name: V29.6 oblique electric sheet conductivity bounds
+name: V29.7 causal broadband angular oscillator inverse design
 on:
   workflow_dispatch:
   pull_request:
@@ -2101,4 +2101,59 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v296-angular-bound
+          path: results/
+  angular_causal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/angular-causal.log
+          import numpy as np
+          from scipy.optimize import linprog
+          import itertools,json
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          energies=np.array([.1,.25,.5,1.,1.5,2.,2.5,3.,3.5,4.,5.,6.,8.,10.,15.,20.,30.,50.])
+          def kernel(wl,width):
+              w=2*np.pi*c/(wl*1e-9)
+              return -1j*w[:,None]/c*1e20*e*e/(me*eps)/((energies[None,:]*e/hb)**2-w[:,None]**2-1j*width*e/hb*w[:,None])
+          def adm(ns,angle,pol):
+              q=np.sin(np.deg2rad(angle)); a=np.sqrt(1-q*q); b=np.sqrt(ns*ns-q*q)
+              return (a,b) if pol=='TE' else (1/a,ns*ns/b)
+          rows=[]
+          for ns,amax,width,sign in itertools.product((1.,1.5),(30,45,60,75),(.001,.01,.02,.1),(-1,1)):
+              angles=list(itertools.product(range(0,amax+1,15),('TE','TM')))
+              admittances=[adm(ns,a,p) for a,p in angles]
+              # Conservative sufficient constraints, normalized z=Z0*sigma.
+              # A=4*y0*Re(z)/|S+z|^2 <= Re(z)/ys for passive z.
+              remax=min(.02*ys for y0,ys in admittances)
+              cold=min(np.sqrt(max(0,(y0+ys)**2/.95-(y0+ys+remax)**2)) for y0,ys in admittances)
+              hot=max(y0+ys+remax for y0,ys in admittances)
+              k=kernel(np.arange(400.,701.,2.),width); m=len(energies); zero=np.zeros_like(k.real)
+              A=np.vstack([np.c_[k.real,zero],np.c_[k.imag,zero],np.c_[-k.imag,zero],np.c_[zero,k.real],np.c_[zero,-sign*k.imag]])
+              b=np.concatenate([np.full(len(k),remax),np.full(len(k),cold),np.full(len(k),cold),np.full(len(k),remax),np.full(len(k),-hot)])
+              res=linprog(np.r_[np.ones(m),np.zeros(m)],A_ub=A,b_ub=b,A_eq=np.r_[np.ones(m),-np.ones(m)][None,:],b_eq=[0],bounds=(0,None),method='highs')
+              row=dict(substrate=ns,max_angle=amax,width_eV=width,sign=sign,status=int(res.status),lp_success=bool(res.success),fine_pass=False)
+              if res.success:
+                  kf=kernel(np.arange(400.,700.0001,.1),width); xc,xh=res.x[:m],res.x[m:]; zc,zh=kf@xc,kf@xh
+                  Ts=[]; Rs=[]; As=[]
+                  for y0,ys in admittances:
+                      S=y0+ys; D=y0-ys
+                      Ts.append(float(min(S*S/abs(S+zc)**2)))
+                      Rs.append(float(min(abs((D-zh)/(S+zh))**2)))
+                      As.extend(float(max(4*y0*z.real/abs(S+z)**2)) for z in (zc,zh))
+                  row.update(budget_m2=float(xc.sum()*1e20),redistributed_m2=float(np.maximum(xh-xc,0).sum()*1e20),cold_weights_m2=(xc*1e20).tolist(),hot_weights_m2=(xh*1e20).tolist(),min_relative_T=min(Ts),min_R=min(Rs),max_A=max(As),fine_pass=bool(min(Ts)>=.95-1e-8 and min(Rs)>=.5-1e-8 and max(As)<=.02+1e-8))
+              rows.append(row)
+          valid=[r for r in rows if r['fine_pass']]
+          summary=dict(count=len(rows),lp_feasible=sum(r['lp_success'] for r in rows),fine_passes=len(valid),best_glass_75=min((r for r in valid if r['substrate']==1.5 and r['max_angle']==75),key=lambda r:r['budget_m2'],default=None),qualified=0)
+          print('GS_V297',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,energies_eV=energies.tolist(),rows=rows,limitations='Conservative sufficient LP constraints, finite Lorentz basis, scalar tangential sheet, semi-infinite substrate. Infeasibility is not a universal impossibility result. No microscopic mechanism, simultaneous illumination or packing validation. Sampled angles and wavelengths.'),open('results/angular-causal.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v297-angular-causal
           path: results/
