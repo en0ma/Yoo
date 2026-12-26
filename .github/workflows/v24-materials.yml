@@ -1,4 +1,4 @@
-name: V28.2 hybrid bright dark electronic coherence tradeoff
+name: V28.3 dispersive interaction energy and optical modulation audit
 on:
   workflow_dispatch:
   pull_request:
@@ -1488,4 +1488,53 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v282-hybrid-coherence
+          path: results/
+  dispersive_interaction:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/dispersive.log
+          import numpy as np
+          import math,itertools,json
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          N=1.3e20; w=2*np.pi*c/(np.arange(450,651,2)*1e-9)
+          def spec(E,f):
+              a=e*e*f/(me*eps)/((E*e/hb)**2-w*w-1j*.02*e/hb*w)
+              t=2/(2-1j*w/c*N*a)
+              T=abs(t)**2; R=abs(t-1)**2; A=1-T-R
+              assert min(A)>=-1e-9
+              return T,R,np.maximum(A,0)
+          rows=[]
+          # Density-density coupling U n_dark n_bright. For one normalized
+          # dark excitation uniformly spread over M sites, local shift U/M.
+          # Also report inverse local shift needed, without treating optical
+          # transition shift as an actual stored ground-state energy cost.
+          for L,E0,f,U,nd in itertools.product((10e-6,100e-6,1e-3),(4.,6.,10.,15.),(1.,4.,16.),(.01,.1,1.,10.),(1.,15.,100.)):
+              M=math.pi*L*L*N
+              shift=U*nd/M
+              cold=spec(E0,f); hot=spec(E0-shift,f)
+              optical=bool(min(cold[0])>=.95 and min(hot[1])>=.5 and max(max(cold[2]),max(hot[2]))<=.02)
+              rows.append(dict(radius_m=L,sites=M,cold_transition_eV=E0,oscillator_strength=f,local_interaction_eV=U,dark_excitations=nd,local_shift_eV=shift,min_cold_T=float(min(cold[0])),min_hot_R=float(min(hot[1])),max_A=float(max(max(cold[2]),max(hot[2]))),required_U_for_1eV_shift=M/nd,proxy_pass=optical))
+          inverse=[]
+          for E0,f in itertools.product((4.,6.,10.,15.),(1.,4.,16.)):
+              cold=spec(E0,f)
+              if min(cold[0])<.95 or max(cold[2])>.02: continue
+              for E1 in np.linspace(.1,E0,500):
+                  hot=spec(float(E1),f)
+                  if min(hot[1])>=.5 and max(hot[2])<=.02:
+                      inverse.append(dict(cold_eV=E0,hot_eV=float(E1),f=f,required_shift_eV=float(E0-E1),min_hot_R=float(min(hot[1]))))
+          best=min(inverse,key=lambda r:r['required_shift_eV'],default=None)
+          summary=dict(count=len(rows),proxy_passes=sum(r['proxy_pass'] for r in rows),max_local_shift_eV=max(r['local_shift_eV'] for r in rows),inverse_optical_count=len(inverse),minimum_required_shift=best,qualified=0)
+          print('GS_V283',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,inverse=inverse,limitations='Local density-density interaction with uniform normalized dark excitation. No collective phase transition or long-range interaction included. Dark population prescribed, not derived. Transition shift not ground-state energy cost. Independent Lorentz sheet, no simultaneous probe or atomistic validation.'),open('results/dispersive.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v283-dispersive
           path: results/
