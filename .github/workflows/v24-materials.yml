@@ -1,4 +1,4 @@
-name: V26.0 nonlinear resonator coupled mode feasibility
+name: V26.1 resonator branch accessibility and hysteresis audit
 on:
   workflow_dispatch:
   pull_request:
@@ -451,4 +451,64 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v260-resonator
+          path: results/
+  branch_audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/branch.log
+          import numpy as np,itertools,json
+          from scipy.optimize import brentq
+          # Dimensionless adiabatic continuation of Kerr resonator branches.
+          # d is cold detuning in amplitude half-width units; drive >= 0.
+          # Analytic folds partition the cubic into monotone intervals.
+          rows=[]
+          for d,loss in itertools.product((2.,3.,4.,5.,6.,8.,10.,15.,20.),(0.,.005,.01,.02,.05)):
+              folds=[(2*d-np.sqrt(d*d-3))/3,(2*d+np.sqrt(d*d-3))/3]
+              def drive(x): return x*(1+(d-x)**2)
+              up=drive(folds[0]); down=drive(folds[1])
+              def state(x):
+                  r=-(1-loss)/(1-1j*(d-x)); t=1+r
+                  R=float(abs(r)**2); T=float(abs(t)**2); A=1-R-T
+                  assert A>=-1e-12
+                  return R,T,A
+              # Include both folds and the resonant point in the drive grid.
+              powers=np.unique(np.r_[np.linspace(0,1.2*max(up,d),401),up,down,d])
+              def roots(p):
+                  bounds=[0.,*folds,max(2*d+1,p+1)]
+                  out=[]
+                  for l,h in zip(bounds[:-1],bounds[1:]):
+                      fl,fh=drive(l)-p,drive(h)-p
+                      if abs(fl)<1e-10: out.append(float(l))
+                      if fl*fh<0: out.append(float(brentq(lambda x:drive(x)-p,l,h)))
+                      if abs(fh)<1e-10: out.append(float(h))
+                  return sorted(set(out))
+              coldT=state(0)[1]
+              any_pass=0; up_pass=0; down_pass=0; both_pass=0
+              max_up=0.; max_any=0.
+              for p in powers:
+                  stable=[x for x in roots(p) if 1+d*d-4*d*x+3*x*x>1e-8]
+                  if not stable: continue
+                  ss=[state(x) for x in stable]
+                  def ok(s): return coldT>=.95 and s[0]>=.5 and s[2]<=.02
+                  # Adiabatic increasing drive follows lowest stable root;
+                  # decreasing drive follows highest stable root.
+                  any_pass+=int(any(map(ok,ss)))
+                  up_pass+=int(ok(ss[0])); down_pass+=int(ok(ss[-1]))
+                  both_pass+=int(all(map(ok,ss)))
+                  max_up=max(max_up,ss[0][0]); max_any=max(max_any,max(s[0] for s in ss))
+              rows.append(dict(detuning=d,loss=loss,cold_T=coldT,fold_up=float(up),fold_down=float(down),hysteresis_ratio=float(up/down),samples=len(powers),any_pass=any_pass,up_pass=up_pass,down_pass=down_pass,both_pass=both_pass,max_up_R=max_up,max_any_R=max_any))
+          summary=dict(count=len(rows),cold_transparent=sum(r['cold_T']>=.95 for r in rows),any_branch_cases=sum(r['any_pass']>0 for r in rows),increasing_cases=sum(r['up_pass']>0 for r in rows),both_direction_cases=sum(r['both_pass']>0 for r in rows),best_up=max(rows,key=lambda r:r['max_up_R'] if r['cold_T']>=.95 else -1),qualified=0)
+          print('GS_V261',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Adiabatic steady-state branch continuation, not time-domain dynamics. No absolute intensity calibration, simultaneous weak probe, broadband response or material realization. Sampled drive intervals may miss narrow passing regions.'),open('results/branch.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v261-branch
           path: results/
