@@ -1,4 +1,4 @@
-name: V32.1 radiative consistency of dark relaxation channel
+name: V32.2 population interpolated bilayer simultaneous probe audit
 on:
   workflow_dispatch:
   pull_request:
@@ -3426,4 +3426,57 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v321-dark-relaxation
+          path: results/
+  population_bilayer_probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/probe.log
+          import numpy as np
+          import itertools,json
+          # V30.8 optimized bilayer weights, cold/hot for each sheet.
+          w=np.array([0.22093643338000193,0,0,0,0.11903874201197329,1.3308194142076453,0.6259453310651631,0.990877721538398,0.3927308683697167,19.44925185610301,1.64878095285596,0.12125650273059257,11.647243751353056,0.3289142495088575,0.10836436617439935,0.8396324978636234,0.09907893937647631,1.0045361620343312,0.378514235277244,6.953278709501366,0.07920663824336908,0.6157089633912266,0.2310601223031098,0,0,0,0.9756691745673794,0.859795518865435,0.926504781234751,19.063548930792418,2.616282795595492,0.33951991551468547,4.548140418655615,0.5799205006155158,0,0.08363718844522361,0.8059460854731966,0,0.6681941389526755,13.10985308614529]).reshape(2,2,10)
+          wl=np.arange(400.,700.01,.5); E=1239.841984/wl
+          energies=np.array([.1,.5,1,1.5,3.5,4,6,10,20,50])
+          # Frozen population weak probe sees the same linearized sheet as pump.
+          # Interpolation of endpoint spectra is a diagnostic, not a microscopic model.
+          rows=[]
+          for width,T,scale in itertools.product((.001,.002,.01),(253.15,298.15,358.15),(1.,)):
+              k=-1j*E[:,None]/(energies[None,:]**2-E[:,None]**2-1j*width*E[:,None])
+              n=1/np.expm1(.3/(8.617333262e-5*T))
+              gamma=182.13548100188186; up=gamma*n; down=gamma*(1+n)
+              flux=(10/300)/((1239.841984/550)*1.602176634e-19)
+              arrival=flux*.02*630957344.48/6.566072039856357e21
+              p0=(up+.01*arrival)/(up+.01*arrival+down); p1=(up+arrival)/(up+arrival+down)
+              def optics(p,angle,pol):
+                  z1,z2=(k@((1-p)*w[:,0,:]+p*w[:,1,:]).T).T
+                  q=np.sin(np.deg2rad(angle)); g=np.sqrt(1-q*q); gs=np.sqrt(2.25-q*q)
+                  y=g if pol=='TE' else 1/g; s=gs if pol=='TE' else 2.25/gs
+                  phase=2*np.pi*20*g/wl; P=np.cos(phase); u=-1j*np.sin(phase)/y; v=-1j*y*np.sin(phase)
+                  aa=P+u*z2; bb=u; cc=z1*aa+v+P*z2; dd=z1*u+P
+                  den=y*(aa+bb*s)+cc+dd*s
+                  t=2*y/den; rr=(y*(aa+bb*s)-cc-dd*s)/den
+                  tr=s/y*abs(t)**2; R=abs(rr)**2; A=1-tr-R
+                  assert np.min(A)>-1e-8
+                  bare=4*y*s/(y+s)**2
+                  return tr/bare,R,A,tr
+              cold=[]; hot=[]; endpoint=[]
+              for angle,pol in itertools.product(np.arange(0,75.01,2.5),('TE','TM')):
+                  cold.append(optics(p0,angle,pol)); hot.append(optics(p1,angle,pol)); endpoint.append(optics(1,angle,pol))
+              ct=min(np.min(v[0]) for v in cold); hr=min(np.min(v[1]) for v in hot)
+              probe=min(np.min(v[0]) for v in hot); absorption=max(np.max(v[2]) for v in cold+hot)
+              rows.append(dict(width_eV=width,temperature_K=T,cold_population=p0,hot_population=p1,min_cold_relative_T=float(ct),min_hot_R=float(hr),min_frozen_probe_relative_T=float(probe),max_absorption=float(absorption),endpoint_min_R=float(min(np.min(v[1]) for v in endpoint)),proxy=bool(ct>=.95 and hr>=.5 and probe>=.95 and absorption<=.02)))
+          summary=dict(count=len(rows),proxy_passes=sum(r['proxy'] for r in rows),rows=rows,qualified=0)
+          print('GS_V322',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,limitations='V30.8 endpoint spectra linearly interpolated by V32.1 populations; assumes fixed absorption for population kinetics, no optical feedback, frozen population probe, no coherent mixing or mode-selective response. Not a microscopic material simulation.'),open('results/probe.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v322-population-bilayer-probe
           path: results/
