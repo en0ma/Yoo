@@ -1,4 +1,4 @@
-name: V32.4 finite coherence mode overlap and diffuse scene
+name: V32.5 broadband fixed kernel source overlap robustness
 on:
   workflow_dispatch:
   pull_request:
@@ -3553,4 +3553,42 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v324-finite-coherence
+          path: results/
+  broadband_overlap_robustness:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/overlap.log
+          import numpy as np
+          import itertools,json
+          wl=np.linspace(400,700,31)
+          k=2*np.pi/(wl*.001)
+          limit=.06246722569464212
+          rows=[]
+          for L,coh,pump,weak,sep in itertools.product(np.geomspace(.1,10000,81),(.1,1.,10.,100.,1000.),(.01,.1,1.,5.),(.01,.1,1.,5.),(0.,.1,.5,1.,2.,5.,10.,15.)):
+              le=min(L,coh)
+              sp=k*np.deg2rad(pump); sw=k*np.deg2rad(weak)
+              selfo=1/(1+2*le**2*sp**2)
+              den=1+le**2*(sp**2+sw**2)
+              cross=np.exp(-le**2*(k*np.sin(np.deg2rad(sep)))**2/(2*den))/den
+              ratio=cross/selfo
+              worst=float(np.max(ratio)); retain=float(np.min(selfo))
+              # A fraction alpha of probe power shares pump angular distribution.
+              # Cross/self becomes alpha+(1-alpha)*ratio.
+              alpha=max(0.,(limit-worst)/(1-worst)) if worst<limit else 0.
+              rows.append(dict(domain_um=float(L),coherence_um=coh,pump_sigma_deg=pump,weak_sigma_deg=weak,separation_deg=sep,worst_cross_self=worst,min_self_overlap=retain,max_shared_fraction=float(alpha),proxy=bool(worst<=limit and retain>=.5)))
+          passes=[r for r in rows if r['proxy']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),same_direction_passes=sum(r['separation_deg']==0 for r in passes),equal_width_same_direction_passes=sum(r['separation_deg']==0 and r['pump_sigma_deg']==r['weak_sigma_deg'] for r in passes),shared_fraction_1pct_passes=sum(r['max_shared_fraction']>=.01 for r in passes),shared_fraction_5pct_passes=sum(r['max_shared_fraction']>=.05 for r in passes),best_same_direction=min((r for r in passes if r['separation_deg']==0),key=lambda r:r['domain_um'],default=None),qualified=0)
+          print('GS_V325',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Fixed hypothetical Gaussian diagonal mode kernel over 31 wavelengths, incoherent angular mixture, normal incidence, phenomenological coherence cap. Shared fraction is power in pump angular distribution, not source identity. No absolute nonlinear strength, microscopic derivation, or Maxwell scattering qualification.'),open('results/overlap.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v325-broadband-overlap
           path: results/
