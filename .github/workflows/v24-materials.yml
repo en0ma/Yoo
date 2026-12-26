@@ -1,4 +1,4 @@
-name: V27.9 stochastic inverse lifetime and energy audit
+name: V28.0 stochastic switching and microscopic coherence audit
 on:
   workflow_dispatch:
   pull_request:
@@ -1344,4 +1344,71 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v279-stochastic-inverse
+          path: results/
+  microscopic_audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/microscopic.log
+          import numpy as np
+          from scipy.linalg import eigh_tridiagonal
+          from scipy.optimize import brentq
+          import math,itertools,json
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          N=1.3e20; w=2*np.pi*c/(np.arange(450,651,2)*1e-9)
+          def alpha(E):
+              return e*e*16/(me*eps)/((E*e/hb)**2-w*w-1j*.02*e/hb*w)
+          def absorb(a):
+              t=2/(2-1j*w/c*N*a)
+              return np.maximum(1-abs(t)**2-abs(t-1)**2,0)
+          ac,ah=absorb(alpha(15.)),absorb(alpha(1.5))
+          kinetics=[]; transport=[]
+          for L,z in itertools.product((10e-6,100e-6,1e-3),(8.,10.,15.,20.)):
+              r0,r1=[float(math.pi*L*L*10/300*np.mean(A/(hb*w))) for A in (ac,ah)]
+              tau=z/r1
+              # Dimensionless birth-death generator, reflecting truncation at n=160.
+              n=np.arange(161,dtype=float)
+              def model(scale):
+                  birth=np.full(len(n),r1*tau*scale); birth[0]=r0*tau*scale; birth[-1]=0
+                  death=n
+                  logp=np.r_[0.,np.cumsum(np.log(birth[:-1]/death[1:]))]
+                  p=np.exp(logp-max(logp)); p/=sum(p)
+                  assert p[-1]<1e-20
+                  eig,U=eigh_tridiagonal(-birth-death,np.sqrt(birth[:-1]*death[1:]))
+                  return p,eig,U
+              weak,bright=model(.01),model(1.)
+              def settle(initial,target,limit):
+                  p,ev,U=target
+                  # Reversible spectral representation for probability of n=0.
+                  coeff=(U.T@(initial[0]/np.sqrt(p)))*U[0,:]*np.sqrt(p[0])
+                  # Avoid cancellation from extreme stationary ratios using
+                  # direct finite-state uniformization for early times instead
+                  # if spectral reconstruction is numerically inconsistent.
+                  if abs(sum(coeff)-initial[0][0])>1e-6: return None
+                  ev=np.minimum(ev,0)
+                  def err(t): return abs(float(np.dot(coeff,np.exp(ev*t/tau)))-p[0])
+                  tol=.01*abs(initial[0][0]-p[0])
+                  if err(limit)>tol: return None
+                  return float(brentq(lambda t:err(t)-tol,0,limit,xtol=1e-15))
+              on=settle(weak,bright,.01); off=settle(bright,weak,.1)
+              kinetics.append(dict(radius_m=L,z=z,tau_s=tau,weak_active=float(1-weak[0][0]),bright_active=float(1-bright[0][0]),on_s=on,off_s=off,kinetic_proxy=on is not None and off is not None))
+              for pitch,J,T2 in itertools.product((.1e-9,.3e-9,1e-9),(.01,.1,1.),(1e-14,1e-12,1e-10,1e-8)):
+                  v=2*J*e*pitch/hb
+                  # 1D nearest-neighbor tight-binding maximum group speed.
+                  # Ballistic coherence length and illustrative random-walk D.
+                  ell=v*T2; D=v*v*T2/2
+                  transport.append(dict(radius_m=L,z=z,pitch_m=pitch,J_eV=J,T2_s=T2,max_group_speed_m_s=v,ballistic_coherence_m=ell,diffusion_m2_s=D,required_speed_m_s=L/tau,required_diffusion_m2_s=L*L/(4*tau),ballistic_proxy=bool(v*tau>=L and ell>=L),diffusion_proxy=bool(4*D*tau>=L*L)))
+          summary=dict(kinetic_count=len(kinetics),kinetic_passes=sum(r['kinetic_proxy'] for r in kinetics),transport_count=len(transport),ballistic_passes=sum(r['ballistic_proxy'] for r in transport),diffusion_passes=sum(r['diffusion_proxy'] for r in transport),leading_kinetics=next(r for r in kinetics if r['radius_m']==1e-3 and r['z']==15.),qualified=0)
+          print('GS_V280',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,kinetics=kinetics,transport=transport,limitations='Binary domain Markov kinetics, spectral reconstruction may be ill-conditioned; null indicates unresolved. Tight-binding speed and random-walk diffusion are illustrative, not derived from material. Transport does not establish collective optical coupling. No simultaneous optical recalculation or atomistic qualification.'),open('results/microscopic.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v280-microscopic
           path: results/
