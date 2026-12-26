@@ -1,4 +1,4 @@
-name: V33.0 dimensional kinetic and optical strength consistency
+name: V33.1 shortest feasible interaction and dimensional stability
 on:
   workflow_dispatch:
   pull_request:
@@ -3789,4 +3789,51 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v330-dimensional-interaction
+          path: results/
+  shortest_feasible_interaction:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/shortest.log
+          import numpy as np
+          from scipy.optimize import differential_evolution
+          import itertools,json
+          h=1.054571817e-34; e=1.602176634e-19; me=9.1093837e-31
+          limit=.06246722569464212
+          rows=[]
+          for amin,shortmin in itertools.product((.1,.5,1.,2.,5.,10.,15.),(.0002,.001,.005,.01)):
+              qlo=2*np.pi/.7*np.sin(np.deg2rad(amin))
+              qhi=2*np.pi/.4*np.sin(np.deg2rad(75))
+              q=np.geomspace(qlo,qhi,501)
+              def evaluate(p,q):
+                  L,l=np.exp(p[:2]); comp=p[2]
+                  return np.abs(1+(np.exp(-.5*(L*q)**2)-comp*np.exp(-.5*(l*q)**2))/(1-comp))
+              def objective(p):
+                  L,l=np.exp(p[:2])
+                  violation=max(0.,float(np.max(evaluate(p,q)))-limit)+max(0.,l/L-.3)
+                  return p[0]+1e5*violation
+              opt=differential_evolution(objective,[(np.log(.1),np.log(1000)),(np.log(shortmin),np.log(.1)),(.1,.9)],seed=42,maxiter=250,popsize=15,tol=1e-8)
+              L,l=np.exp(opt.x[:2]); comp=opt.x[2]
+              fine=np.geomspace(qlo,qhi,20001)
+              worst=float(np.max(evaluate(opt.x,fine)))
+              # Determine exact sufficient linear stability threshold for this
+              # kernel numerically; retain kappa=1 for conservative energy bound.
+              x=np.geomspace(1e-5,100,10001)
+              v=np.exp(-.5*x*x)-comp*np.exp(-.5*(l/L*x)**2)
+              kmin=float(max(0,np.max(-2*v/x**2)))
+              shift=(1-comp)*h*h/(2*1e-5*me*(L*1e-6)**2)/e
+              rows.append(dict(min_angle_deg=amin,short_floor_nm=shortmin*1000,long_um=float(L),short_um=float(l),compensation=float(comp),worst_cross_self=worst,sampled_kappa_min=kmin,conservative_shift_eV=float(shift),shift_linewidth_ratio=float(shift/1e-6),selectivity_proxy=bool(worst<=limit+1e-8 and l/L<=.3),joint_proxy=bool(worst<=limit+1e-8 and l/L<=.3 and shift>=1e-6),optimizer_success=bool(opt.success)))
+          summary=dict(count=len(rows),selectivity_passes=sum(r['selectivity_proxy'] for r in rows),joint_passes=sum(r['joint_proxy'] for r in rows),wide_angle_joint_passes=sum(r['joint_proxy'] and r['min_angle_deg']==.1 for r in rows),rows=rows,qualified=0)
+          print('GS_V331',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,limitations='Sampled penalty optimization, normal pump and distinct plane waves, hypothetical compensated kernel, optimistic fixed mass 1e-5 electron masses and linewidth 1 micro-eV. Conservative kappa=1 energy bound, sampled kappa threshold diagnostic only. No microscopic coupling, excitation density consistency or actual optical reflection qualification.'),open('results/shortest.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v331-shortest-interaction
           path: results/
