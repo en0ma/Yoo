@@ -1,4 +1,4 @@
-name: V25.0 physical feasibility and mode discrimination
+name: V25.1 self consistent nonlinear diffraction
 on:
   workflow_dispatch:
   pull_request:
@@ -93,4 +93,60 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v25-feasibility
+          path: results/
+  nonlinear:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/nonlinear.log
+          import numpy as np,itertools,json
+          from scipy.optimize import root
+          rows=[]
+          # TE scalar monochromatic Kerr sheet, Fourier harmonics of two
+          # incident transverse wavevectors. Fundamental-frequency approximation.
+          # Outgoing wave admittance Y=kz/k, including evanescent harmonics.
+          for angle,ratio,a,M in itertools.product((.1,1,5,15,45),(.001,.01,.1),(.2,1.,2.),(5,10)):
+              n=np.arange(-M,M+1); q=n*np.sin(np.deg2rad(angle))
+              Y=np.sqrt(1-q*q+0j)
+              inc=np.zeros(len(n),complex); inc[M]=1; inc[M+1]=np.sqrt(ratio)
+              # Oversampled collocation avoids cubic aliasing.
+              theta=2*np.pi*np.arange(8*M+8)/(8*M+8)
+              F=np.exp(1j*theta[:,None]*n)
+              def pol(u):
+                  field=F@u
+                  return F.conj().T@(abs(field)**2*field)/len(theta)
+              def residual(v,b):
+                  u=v[:len(n)]+1j*v[len(n):]
+                  z=Y*(u-inc)-1j*b*pol(u)
+                  return np.r_[z.real,z.imag]
+              v=np.r_[inc.real,inc.imag]
+              for b in np.linspace(0,a,21)[1:]:
+                  sol=root(residual,v,args=(b,),tol=1e-10)
+                  v=sol.x
+              err=float(np.max(abs(residual(v,a))))
+              u=v[:len(n)]+1j*v[len(n):]; r=u-inc
+              power=Y.real
+              pin=float(np.sum(power*abs(inc)**2))
+              pout=float(np.sum(power*(abs(u)**2+abs(r)**2)))
+              balance=abs(pout-pin)/pin
+              pump_R=float(abs(r[M])**2)
+              weak_T=float(abs(u[M+1])**2/ratio)
+              extra=float(np.sum(power[(n!=0)&(n!=1)]*(abs(u[(n!=0)&(n!=1)])**2+abs(r[(n!=0)&(n!=1)])**2))/pin)
+              valid=err<1e-8 and balance<1e-7
+              rows.append(dict(angle_deg=angle,ratio=ratio,normalized_Kerr=a,harmonics=M,residual=err,power_error=balance,pump_mode_R=pump_R,weak_mode_T=weak_T,extra_mode_power=extra,valid=bool(valid),proxy_pass=bool(valid and pump_R>=.5 and .95<=weak_T<=1.05 and extra<=.01)))
+          pairs=list(zip(rows[::2],rows[1::2]))
+          converged=[(a,b) for a,b in pairs if a['valid'] and b['valid'] and max(abs(a[k]-b[k]) for k in ('pump_mode_R','weak_mode_T','extra_mode_power'))<.01]
+          summary=dict(count=len(rows),valid=sum(r['valid'] for r in rows),converged_pairs=len(converged),converged_proxy_passes=sum(a['proxy_pass'] and b['proxy_pass'] for a,b in converged),qualified=0)
+          print('GS_V251',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Scalar TE monochromatic coherent Kerr sheet; normalized nonlinearity not material-realistic; weak output mode can contain redistributed pump energy, not tagged weak photons. No temporal harmonics, incoherence, vector polarization, material or stability validation.'),open('results/nonlinear.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v251-nonlinear
           path: results/
