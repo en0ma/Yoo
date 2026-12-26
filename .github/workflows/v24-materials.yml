@@ -1,4 +1,4 @@
-name: V26.7 resonance loss and differential thermal tolerance
+name: V27.0 broadband electronic population energy budget
 on:
   workflow_dispatch:
   pull_request:
@@ -803,4 +803,46 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v267-tolerance
+          path: results/
+  population_budget:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/population.log
+          import math,itertools,json
+          h=6.62607015e-34; c=299792458.; e=1.602176634e-19
+          wl=550e-9; photon=h*c/wl
+          rows=[]
+          # Optimistic photon-driven reversible electronic population model.
+          # Each absorbed photon creates at most one excitation, with optional
+          # assumed collective optical participation M, not carrier multiplication.
+          # Steady population p=rate*tau/(1+rate*tau).
+          for lux,N,A,tau,M in itertools.product((10.,100.,1000.),(1e14,1e16,1e18,1e20),(.001,.01,.02),(1e-6,1e-4,.001,.01,.02),(1,100,10000,1000000)):
+              I=lux/300
+              rate=A*I/(photon*N)
+              p=rate*tau/(1+rate*tau)
+              weak=rate/100*tau/(1+rate/100*tau)
+              # Poisson coverage of sites by excited domains; optimistic independent domains.
+              bright_coverage=-math.expm1(-M*p)
+              weak_coverage=-math.expm1(-M*weak)
+              # 90% recovery of population, not necessarily optical response.
+              recovery=math.log(10)*tau
+              response=math.log(10)/(rate+1/tau)
+              # Required sheet contrast for a lossless electric sheet at R=.5.
+              # Assume participating sites add coherently to real sheet susceptibility.
+              required_site_alpha_volume=2/(2*math.pi/wl)/(N*max(bright_coverage,1e-300))
+              rows.append(dict(lux=lux,site_density_m2=N,absorbed_fraction=A,lifetime_s=tau,assumed_collective_sites=M,bright_population=p,weak_population=weak,bright_coverage=bright_coverage,weak_coverage=weak_coverage,response_s=response,recovery_s=recovery,required_site_polarizability_volume_m3=required_site_alpha_volume,proxy_pass=bright_coverage>=.5 and weak_coverage<=.05 and response<=.01 and recovery<=.1))
+          passes=[r for r in rows if r['proxy_pass']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),passes10lux=sum(r['lux']==10 for r in passes),best10lux=min((r for r in passes if r['lux']==10),key=lambda r:r['required_site_polarizability_volume_m3'],default=None),best_independent=max((r for r in rows if r['assumed_collective_sites']==1 and r['lux']==10),key=lambda r:r['bright_coverage']),qualified=0)
+          print('GS_V270',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Hypothetical reversible electronic excitation, not chemical switching. Assumes constant absorption and one excitation per absorbed photon, representative wavelength and efficacy. Collective coverage is an assumed proxy, not derived from a Hamiltonian. Sheet polarizability requirement is optimistic coherent real contrast, not an actual optical prediction. No source discrimination, oscillator strength, thermal noise or material validation.'),open('results/population.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v270-population
           path: results/
