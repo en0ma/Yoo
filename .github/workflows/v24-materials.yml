@@ -1,4 +1,4 @@
-name: V32.2 population interpolated bilayer simultaneous probe audit
+name: V32.3 passive mode selectivity necessary bounds
 on:
   workflow_dispatch:
   pull_request:
@@ -3479,4 +3479,39 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v322-population-bilayer-probe
+          path: results/
+  mode_selectivity_bound:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/selectivity.log
+          import math,itertools,json
+          rows=[]
+          # Lossless reactive electric sheet between air and glass.
+          # Normalized admittances y,s; T/Tbare=1/(1+(b/(y+s))**2).
+          # R=( (y-s)**2+b**2 )/( (y+s)**2+b**2 ).
+          # Zero cold sheet response, no mode conversion, diagonal effective response.
+          for angle,pol,Tmin,Rmin in itertools.product(range(0,76,5),('TE','TM'),(.95,.98,.99),(.5,.6,.75)):
+              q=math.sin(math.radians(angle)); g=math.sqrt(1-q*q); gs=math.sqrt(2.25-q*q)
+              y=g if pol=='TE' else 1/g; s=gs if pol=='TE' else 2.25/gs
+              bareR=((y-s)/(y+s))**2
+              bmax=(y+s)*math.sqrt(1/Tmin-1)
+              bmin=math.sqrt(max(0,(Rmin*(y+s)**2-(y-s)**2)/(1-Rmin)))
+              rows.append(dict(angle=angle,pol=pol,Tmin=Tmin,Rmin=Rmin,bare_R=bareR,bright_b_min=bmin,weak_b_max=bmax,cross_self_max=bmax/bmin if bmin else None))
+          ref=[r for r in rows if r['Tmin']==.95 and r['Rmin']==.5]
+          # For independently addressed pump/probe angles, worst ratio of allowed
+          # weak response to required bright response in this sheet model.
+          pair=min(r['weak_b_max'] for r in ref)/max(r['bright_b_min'] for r in ref)
+          summary=dict(count=len(rows),reference_same_mode_min_ratio=min(r['cross_self_max'] for r in ref if r['cross_self_max'] is not None),reference_independent_mode_ratio=pair,reference_normal_incidence=ref[0],qualified=0)
+          print('GS_V323',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Necessary bounds only for lossless scalar electric sheet on glass, zero cold sheet response, diagonal effective mode response, absolute bright reflection and relative weak transmission. Not a bilayer bound or a microscopic mechanism. Same-mode weak field cannot be independently addressed by this model.'),open('results/selectivity.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v323-mode-selectivity
           path: results/
