@@ -1,4 +1,4 @@
-name: V29.7 causal broadband angular oscillator inverse design
+name: V29.8 electric magnetic sheet angular feasibility
 on:
   workflow_dispatch:
   pull_request:
@@ -2156,4 +2156,52 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v297-angular-causal
+          path: results/
+  electric_magnetic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/em.log
+          import numpy as np
+          import itertools,json
+          # GSTC normalized tangential electric admittance z and magnetic impedance m.
+          # y0(1-r)-ys*t=z*(1+r+t)/2
+          # 1+r-t=m*(y0*(1-r)+ys*t)/2
+          def scatter(y0,ys,z,m):
+              mat=np.array([[y0+z/2,ys+z/2],[1+m*y0/2,-1-m*ys/2]],complex)
+              rhs=np.array([y0-z/2,-1+m*y0/2],complex)
+              r,t=np.linalg.solve(mat,rhs)
+              R=abs(r)**2; T=ys/y0*abs(t)**2
+              return T,R,1-T-R
+          rows=[]
+          for ns in (1.,1.5):
+              adm=[]
+              for a,p in itertools.product(range(0,76,15),('TE','TM')):
+                  q=np.sin(np.deg2rad(a)); k0=np.sqrt(1-q*q); ks=np.sqrt(ns*ns-q*q)
+                  y0,ys=(k0,ks) if p=='TE' else (1/k0,ns*ns/ks)
+                  adm.append((a,p,y0,ys))
+              vals=np.r_[0.,np.geomspace(.01,30,30)]
+              for x,b in itertools.product(vals, np.r_[-vals[:0:-1],vals]):
+                  # cold sheet absent; hot purely reactive. Both signs of relative phase.
+                  cases=[]
+                  for a,p,y0,ys in adm:
+                      T,R,A=scatter(y0,ys,1j*x,1j*b)
+                      assert abs(A)<1e-9
+                      tc,rc,ac=scatter(y0,ys,0j,0j)
+                      assert abs(tc-4*y0*ys/(y0+ys)**2)<1e-10
+                      cases.append(dict(angle=a,pol=p,R=float(R)))
+                  rows.append(dict(substrate=ns,electric_normalized=float(x),magnetic_normalized=float(b),min_R=min(v['R'] for v in cases),max_R=max(v['R'] for v in cases),norm=float(np.hypot(x,b)),proxy=all(v['R']>=.5 for v in cases),cases=cases))
+          summary=dict(count=len(rows),by_substrate={str(ns):{kind:min((r for r in rows if r['substrate']==ns and r['proxy'] and (kind=='combined' or r['magnetic_normalized']==0)),key=lambda r:r['norm'],default=None) for kind in ('combined','electric_only')} for ns in (1.,1.5)},qualified=0)
+          print('GS_V298',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Single frequency local scalar tangential GSTC sheet, lossless reactive hot state, absent cold sheet. Norm of normalized electric and magnetic responses is a diagnostic not a physical cost or oscillator budget. No causal broadband dispersion, microscopic mechanism, simultaneous source selectivity, or material qualification.'),open('results/em.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v298-electric-magnetic
           path: results/
