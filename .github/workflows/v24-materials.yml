@@ -1,4 +1,4 @@
-name: V28.0 stochastic switching and microscopic coherence audit
+name: V28.0a stable stochastic switching and microscopic coherence audit
 on:
   workflow_dispatch:
   pull_request:
@@ -1372,7 +1372,10 @@ jobs:
           for L,z in itertools.product((10e-6,100e-6,1e-3),(8.,10.,15.,20.)):
               r0,r1=[float(math.pi*L*L*10/300*np.mean(A/(hb*w))) for A in (ac,ah)]
               tau=z/r1
-              # Dimensionless birth-death generator, reflecting truncation at n=160.
+              # Column generator in dimensionless time; integrate directly
+              # with a stiff solver rather than dividing by tiny probabilities.
+              from scipy.integrate import solve_ivp
+              from scipy.sparse import diags
               n=np.arange(161,dtype=float)
               def model(scale):
                   birth=np.full(len(n),r1*tau*scale); birth[0]=r0*tau*scale; birth[-1]=0
@@ -1380,22 +1383,22 @@ jobs:
                   logp=np.r_[0.,np.cumsum(np.log(birth[:-1]/death[1:]))]
                   p=np.exp(logp-max(logp)); p/=sum(p)
                   assert p[-1]<1e-20
-                  eig,U=eigh_tridiagonal(-birth-death,np.sqrt(birth[:-1]*death[1:]))
-                  return p,eig,U
+                  Q=diags([birth[:-1],-birth-death,death[1:]],[-1,0,1],format='csc')
+                  assert np.max(np.abs(np.asarray(Q.sum(axis=0))))<1e-12
+                  assert np.linalg.norm(Q@p,1)<1e-10
+                  return p,Q
               weak,bright=model(.01),model(1.)
               def settle(initial,target,limit):
-                  p,ev,U=target
-                  # Reversible spectral representation for probability of n=0.
-                  coeff=(U.T@(initial[0]/np.sqrt(p)))*U[0,:]*np.sqrt(p[0])
-                  # Avoid cancellation from extreme stationary ratios using
-                  # direct finite-state uniformization for early times instead
-                  # if spectral reconstruction is numerically inconsistent.
-                  if abs(sum(coeff)-initial[0][0])>1e-6: return None
-                  ev=np.minimum(ev,0)
-                  def err(t): return abs(float(np.dot(coeff,np.exp(ev*t/tau)))-p[0])
+                  p,Q=target
                   tol=.01*abs(initial[0][0]-p[0])
-                  if err(limit)>tol: return None
-                  return float(brentq(lambda t:err(t)-tol,0,limit,xtol=1e-15))
+                  def event(t,y): return abs(y[0]-p[0])-tol
+                  event.terminal=True
+                  event.direction=-1
+                  sol=solve_ivp(lambda t,y:Q@y,(0,limit/tau),initial[0],method='BDF',jac=Q,rtol=1e-9,atol=1e-12,events=event)
+                  if not sol.success: raise RuntimeError(sol.message)
+                  assert np.max(np.abs(sol.y.sum(axis=0)-1))<1e-7
+                  assert np.min(sol.y)>-1e-8
+                  return float(sol.t_events[0][0]*tau) if len(sol.t_events[0]) else None
               on=settle(weak,bright,.01); off=settle(bright,weak,.1)
               kinetics.append(dict(radius_m=L,z=z,tau_s=tau,weak_active=float(1-weak[0][0]),bright_active=float(1-bright[0][0]),on_s=on,off_s=off,kinetic_proxy=on is not None and off is not None))
               for pitch,J,T2 in itertools.product((.1e-9,.3e-9,1e-9),(.01,.1,1.),(1e-14,1e-12,1e-10,1e-8)):
@@ -1406,7 +1409,7 @@ jobs:
                   transport.append(dict(radius_m=L,z=z,pitch_m=pitch,J_eV=J,T2_s=T2,max_group_speed_m_s=v,ballistic_coherence_m=ell,diffusion_m2_s=D,required_speed_m_s=L/tau,required_diffusion_m2_s=L*L/(4*tau),ballistic_proxy=bool(v*tau>=L and ell>=L),diffusion_proxy=bool(4*D*tau>=L*L)))
           summary=dict(kinetic_count=len(kinetics),kinetic_passes=sum(r['kinetic_proxy'] for r in kinetics),transport_count=len(transport),ballistic_passes=sum(r['ballistic_proxy'] for r in transport),diffusion_passes=sum(r['diffusion_proxy'] for r in transport),leading_kinetics=next(r for r in kinetics if r['radius_m']==1e-3 and r['z']==15.),qualified=0)
           print('GS_V280',json.dumps(summary,allow_nan=False))
-          json.dump(dict(summary=summary,kinetics=kinetics,transport=transport,limitations='Binary domain Markov kinetics, spectral reconstruction may be ill-conditioned; null indicates unresolved. Tight-binding speed and random-walk diffusion are illustrative, not derived from material. Transport does not establish collective optical coupling. No simultaneous optical recalculation or atomistic qualification.'),open('results/microscopic.json','w'),allow_nan=False)
+          json.dump(dict(summary=summary,kinetics=kinetics,transport=transport,limitations='Binary domain Markov kinetics, direct stiff integration; null indicates threshold not reached within time limit. First threshold crossing is not a proof of sustained settling. Tight-binding speed and random-walk diffusion are illustrative, not derived from material. Transport does not establish collective optical coupling. No simultaneous optical recalculation or atomistic qualification.'),open('results/microscopic.json','w'),allow_nan=False)
           PY
       - uses: actions/upload-artifact@v4
         with:
