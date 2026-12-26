@@ -1,4 +1,4 @@
-name: V30.7 robust dielectric bilayer inverse design
+name: V30.8 oscillator redistribution minimization and atomic budget
 on:
   workflow_dispatch:
   pull_request:
@@ -2698,4 +2698,75 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v307-robust-bilayer
+          path: results/
+  oscillator_budget:
+    runs-on: ubuntu-latest
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/oscillator-budget.log
+          import numpy as np
+          from scipy.optimize import minimize
+          import itertools,json
+          energies=np.array([.1,.5,1.,1.5,3.5,4.,6.,10.,20.,50.]); n=len(energies)
+          conv=9.1093837e-31*8.8541878128e-12*299792458/(1.602176634e-19*1.054571817e-34)
+          def evaluate(x,wl,angles,d,ns,width):
+              E=1239.841984/wl[:,None]; k=-1j*E/(energies**2-E**2-1j*width*E)
+              q=np.sin(np.deg2rad(angles))[:,None]
+              a=np.sqrt(1-q*q); b=np.sqrt(2.25-q*q); g=np.sqrt(ns*ns-q*q)
+              y=np.r_[a,1/a]; s=np.r_[b,2.25/b]; h=np.r_[g,ns*ns/g]
+              phase=2*np.pi*d*g/wl; phase=np.r_[phase,phase]
+              p=np.cos(phase); u=-1j*np.sin(phase)/h; v=-1j*h*np.sin(phase)
+              out=[]
+              for z1,z2 in ((k@x[:n],k@x[2*n:3*n]),(k@x[n:2*n],k@x[3*n:4*n])):
+                  A=p+u*z2; B=u; C=z1*A+v+p*z2; D=z1*u+p
+                  den=y*(A+B*s)+C+D*s
+                  t=2*y/den; r=(y*(A+B*s)-C-D*s)/den
+                  T=s/y*abs(t)**2; R=abs(r)**2
+                  out.append((T,R,1-T-R))
+              return out[0][0]/(4*y*s/(y+s)**2),out[1][1],out[0][2],out[1][2]
+          eq=np.zeros((2,4*n));eq[0,:n]=1;eq[0,n:2*n]=-1;eq[1,2*n:3*n]=1;eq[1,3*n:]=-1
+          initial=np.array([.017448616414]*9+[25.004949726,2.649440651,.89790104,12.555379967,1.084690161,0,3.852022519,1.072557339,1.24185635,.058615968,1.749523279]+[0]*9+[24.980243629,3.196655036,.897656804,5.028864903,.896548354,1.49711982,.067566332,2.56494177,1.311029361,1.971935572,7.547925676])
+          def delta(x): return np.r_[x[:n]-x[n:2*n],x[2*n:3*n]-x[3*n:4*n]]
+          rows=[]
+          for ns,d,width,penalty in itertools.product((1.,1.45,1.7),(10.,20.,40.),(.001,.01),(1e-6,1e-4)):
+              wl=np.arange(400.,701.,10.); angles=np.arange(0.,76.,15.)
+              def loss(x):
+                  t,r,a,b=evaluate(x,wl,angles,d,ns,width)
+                  z=np.concatenate([(t-.97).ravel(),(r-.515).ravel(),(.015-a).ravel(),(.015-b).ravel()])
+                  return float(np.mean(np.minimum(z,0)**2)+penalty*(np.sqrt(delta(x)**2+1e-10).sum()/2+.05*x.reshape(4,n)[::2].sum()))
+              res=minimize(loss,initial,method='SLSQP',bounds=[(0,100)]*(4*n),constraints=[{'type':'eq','fun':lambda x:eq@x},{'type':'ineq','fun':lambda x:100-x.reshape(4,n)[::2].sum()}],options={'maxiter':250,'ftol':1e-12})
+              x=res.x; cases=[]
+              for dd,nn,ww in itertools.product((d-1,d,d+1),(max(1,ns-.02),ns+.02),(width,width*2)):
+                  t,r,a,b=evaluate(x,np.arange(400.,700.001,.5),np.arange(0.,75.001,2.5),dd,nn,ww)
+                  cases.append([float(t.min()),float(r.min()),float(max(a.max(),b.max())),float(min(a.min(),b.min()))])
+              worst=[min(z[0] for z in cases),min(z[1] for z in cases),max(z[2] for z in cases)]
+              conserved=bool(max(abs(eq@x))<1e-6 and x.reshape(4,n)[::2].sum()<=100+1e-6 and min(z[3] for z in cases)>=-1e-8)
+              violation=max(0,.95-worst[0],.5-worst[1],worst[2]-.02)
+              rows.append(dict(index=ns,separation_nm=d,width_eV=width,penalty=penalty,worst=worst,conserved=conserved,violation=violation,proxy=bool(conserved and violation<=1e-7),inventory_m2=float(x.reshape(4,n)[::2].sum()*conv),redistributed_m2=float(abs(delta(x)).sum()*.5*conv),layer_inventory_m2=[float(x[:n].sum()*conv),float(x[2*n:3*n].sum()*conv)],weights=x.tolist()))
+          passing=[r for r in rows if r['proxy']]
+          best=min(passing,key=lambda r:r['redistributed_m2']) if passing else min(rows,key=lambda r:(not r['conserved'],r['violation']))
+          packing=[]
+          for pitch,electrons,fraction in itertools.product((.2,.3,.5),(1,4,8,16),(.1,.5,1.)):
+              layers=[int(np.ceil(v*(pitch*1e-9)**2/(electrons*fraction))) for v in best['layer_inventory_m2']]
+              thickness=sum(layers)*pitch
+              packing.append(dict(pitch_nm=pitch,electrons=electrons,usable_fraction=fraction,layers=layers,active_thickness_nm=thickness,thin_proxy=bool(thickness<=20)))
+          photons=10/300/(1.98644586e-25/(550e-9))
+          photon_budget=[]
+          for tau,absorption in itertools.product((1e-12,1e-9,1e-6,1e-3,.01),(.001,.01,.02)):
+              photon_budget.append(dict(lifetime_s=tau,absorbed_fraction=absorption,absorbed_photons_m2=photons*tau*absorption,required_redistributed_strength_per_absorbed_photon=best['redistributed_m2']/(photons*tau*absorption)))
+          summary=dict(count=len(rows),proxy_passes=len(passing),best=best,packing_count=len(packing),thin_packing=sum(r['thin_proxy'] for r in packing),best_packing=min(packing,key=lambda r:r['active_thickness_nm']),photon_budget=photon_budget,qualified=0)
+          print('GS_V308',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,packing=packing,limitations='Finite basis penalty optimization, sampled tolerance, ideal spacer, packing assumes cubic site density and usable directional oscillator strength. Photon budget conditional on absorption-driven steady population, not a universal bound on coherent response. No actual atomic composition or simultaneous selectivity.'),open('results/oscillator-budget.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v308-oscillator-budget
           path: results/
