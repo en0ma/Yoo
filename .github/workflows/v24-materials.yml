@@ -1,4 +1,4 @@
-name: V33.8 separate capture reservoir momentum retention
+name: V33.9 reservoir thermal momentum relaxation
 on:
   workflow_dispatch:
   pull_request:
@@ -4158,4 +4158,51 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v338-separate-reservoir
+          path: results/
+  reservoir_thermal_momentum:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/thermal.log
+          import numpy as np
+          import itertools,json
+          h=1.054571817e-34; e=1.602176634e-19; me=9.1093837e-31; kb=1.380649e-23
+          flux=(10/300)/(1239.841984/550*e); L=158.717102733e-6
+          base=.05192803574927363; limit=.06246722569464212
+          initial=np.exp(-.5*(L*2*np.pi/400e-9*np.deg2rad(.001))**2)
+          target=1/(1+limit-base)
+          rows=[]
+          for mass,width,tau,A,eta,U,rate0,activation in itertools.product((1e-6,1e-5,1e-4,.01),(1e-8,1e-7,1e-6,1e-5),(1e-6,1e-4,.01),(.001,.02),(.1,1.),(1e-6,1e-4,.01),(1e6,1e9,1e12),(0.,.1,.3,.6,1.)):
+              density=flux*A*eta*tau*1e-12
+              interaction=U*density
+              cap=h*h/(2*mass*me*L*L)/e/(1.1*.193)
+              T=np.array([253.15,298.15,358.15])
+              rate=rate0*np.exp(-activation*e/(kb*T))
+              # Exponential age distribution under continuous generation.
+              # A momentum-randomizing collision destroys directional memory.
+              retention=initial/(1+rate*tau)
+              cross=base+(1-retention)/retention
+              # Optimistic additional homogeneous linewidth from collisions.
+              effective_width=width+h*rate/e
+              shift=.49*interaction*retention
+              # Classical thermalized parabolic reservoir characteristic
+              # function, diagnostic only; not a model of driven population.
+              thermal=np.exp(-.5*L*L*mass*me*kb*T/h**2)
+              valid=width>=h/(tau*e)
+              proxy=valid and interaction<=cap and np.all(shift>=effective_width) and np.all(cross<=limit)
+              rows.append(dict(mass=mass,width_eV=width,lifetime_s=tau,absorption=A,transfer_yield=eta,U_eV_um2=U,attempt_rate_s=rate0,activation_eV=activation,maximum_scattering_rate_s=float(max(rate)),minimum_retention=float(min(retention)),maximum_cross=float(max(cross)),minimum_shift_width_ratio=float(min(shift/effective_width)),thermalized_retention=float(min(thermal)),required_max_rate_s=float((initial/target-1)/tau),stable=bool(interaction<=cap),lifetime_ok=bool(valid),proxy=bool(proxy)))
+          passes=[r for r in rows if r['proxy']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),zero_barrier_passes=sum(r['activation_eV']==0 for r in passes),minimum_barrier=min((r['activation_eV'] for r in passes),default=None),best=max(passes,key=lambda r:r['minimum_shift_width_ratio'],default=None),qualified=0)
+          print('GS_V339',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Phenomenological activated momentum randomization, continuous generation age distribution, assumed initial angular memory. Activation barrier and attempt rate are not derived from phonon spectrum; gapless scattering omitted. Thermal equilibrium diagnostic assumes classical parabolic dispersion. No microscopic material or optical scattering qualification.'),open('results/thermal.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v339-reservoir-thermal
           path: results/
