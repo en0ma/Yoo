@@ -1,4 +1,4 @@
-name: V33.3 inverse hybrid material property envelope
+name: V33.4 planar photon dispersion and lifetime consistency
 on:
   workflow_dispatch:
   pull_request:
@@ -3934,4 +3934,48 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v333-inverse-hybrid
+          path: results/
+  planar_photon_consistency:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/planar.log
+          import numpy as np
+          import itertools,json
+          h=1.054571817e-34; e=1.602176634e-19; me=9.1093837e-31; c=299792458.
+          E=h*2*np.pi*c/550e-9/e
+          flux=(10/300)/(E*e)
+          X=np.geomspace(1e-4,.99,401)
+          rows=[]
+          for angle,n,Q,gx,tx,margin,A in itertools.product((.1,.5,1.,5.,15.),(1.,1.45,2.,3.),(1e4,1e6,1e8,1e10,1e12),(1e-5,1e-4,.001,.01),(1e-6,1e-3,.01),(1.1,1.5,2.),(.001,.02)):
+              L=158.717102733*np.sin(np.deg2rad(.1))/np.sin(np.deg2rad(angle))
+              # Nondispersive planar cavity, E(k)=sqrt(E0^2+(hbar*c*k/n)^2)
+              mc=E*e*n*n/(me*c*c)
+              gc=E/Q
+              tc=h/(gc*e)
+              mass=1/(X/.1+(1-X)/mc)
+              tau=1/(X/tx+(1-X)/tc)
+              width=X*np.maximum(gx,h/(tx*e))+(1-X)*gc
+              density=flux*A*tau*1e-12
+              cap=h*h/(2*mass*me*(L*1e-6)**2)/e/(margin*.193)
+              required=width/.49
+              Umin=required/(X*X*density)
+              valid=(required<=cap)&(Umin<=.01)
+              idx=np.flatnonzero(valid)
+              i=int(idx[np.argmin(Umin[idx])]) if len(idx) else int(np.argmax(np.minimum(cap/required,.01/Umin)))
+              rows.append(dict(angle=angle,index=n,Q=Q,photon_mass=float(mc),photon_width_eV=float(gc),photon_lifetime_s=float(tc),exciton_width_eV=gx,exciton_lifetime_s=tx,margin=margin,absorption=A,X=float(X[i]),hybrid_lifetime_s=float(tau[i]),hybrid_width_eV=float(width[i]),density_um2=float(density[i]),required_U_eV_um2=float(Umin[i]),stability_ratio=float(cap[i]/required[i]),joint_score=float(min(cap[i]/required[i],.01/Umin[i])),proxy=bool(valid[i])))
+          passes=[r for r in rows if r['proxy']]
+          summary=dict(count=len(rows),fraction_evaluations=len(rows)*len(X),proxy_passes=len(passes),wide_angle_passes=sum(r['angle']==.1 for r in passes),best_wide=max((r for r in rows if r['angle']==.1),key=lambda r:r['joint_score']),best_pass=min(passes,key=lambda r:r['required_U_eV_um2'],default=None),qualified=0)
+          print('GS_V334',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Single 550 nm nondispersive planar cavity branch, assumed Hopfield mixing and unit absorbed photon yield. Photon lifetime tied to Q, exciton linewidth includes population decay floor. No broadband optical scattering, coupling efficiency, actual material, or universal photonic mass bound. Q up to 1e12 exploratory.'),open('results/planar.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v334-planar-photon
           path: results/
