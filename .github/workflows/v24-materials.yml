@@ -1,4 +1,4 @@
-name: V31.6 microscopic cooperative domain packing and coupling audit
+name: V31.7 cooperative nucleation barrier and retention audit
 on:
   workflow_dispatch:
   pull_request:
@@ -3201,4 +3201,55 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v316-microscopic-domain
+          path: results/
+  cooperative_nucleation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/nucleation.log
+          import numpy as np
+          import itertools,json
+          kb=8.617333262e-5
+          radius=123.0798970617007; pitch=.2
+          photon=1239.841984/550
+          rows=[]
+          # Circular 2D droplet, effective wall tension in eV/nm.
+          # Activated phase costs G across full domain; an optical excitation
+          # can supply at most one photon energy, optimistically as uniform bias.
+          for wall,G,eta,attempt in itertools.product((1e-5,1e-4,.001,.01,.1,1.,10.),(.3,.6,1.,2.),(.1,.5,1.),(1e9,1e12,1e13)):
+              def barrier(delta):
+                  # F(r)=2*pi*wall*r+delta*(r/R)^2, endpoint included.
+                  candidates=[0.,radius]
+                  if delta<0:
+                      rc=-np.pi*wall*radius**2/delta
+                      if 0<rc<radius:candidates.append(rc)
+                  return max(2*np.pi*wall*r+delta*(r/radius)**2 for r in candidates)
+              cold=barrier(G)
+              hot=barrier(G-eta*photon)
+              # Optimistic upper bound on photon-assisted rate, not a
+              # microscopic optical transition probability.
+              vals=[]
+              for T in (253.15,298.15,358.15):
+                  dark=attempt*np.exp(-cold/(kb*T))
+                  assisted=attempt*np.exp(-hot/(kb*T))
+                  vals.append(dict(T=T,dark_rate=float(dark),assisted_rate=float(assisted)))
+              darkmax=max(v['dark_rate'] for v in vals)
+              hotmin=min(v['assisted_rate'] for v in vals)
+              # Wall model includes a perimeter at full radius; it is a
+              # finite embedded droplet, not a periodic uniform phase.
+              rows.append(dict(wall_eV_nm=wall,domain_bulk_free_energy_eV=G,photon_energy_fraction=eta,attempt_rate_s=attempt,cold_barrier_eV=cold,assisted_barrier_eV=hot,full_wall_energy_eV=2*np.pi*wall*radius,wall_per_pitch_eV=wall*pitch,max_dark_rate_s=darkmax,min_assisted_rate_s=hotmin,temperature_results=vals,proxy=bool(darkmax<=1 and hotmin>=100)))
+          eligible=[r for r in rows if r['proxy']]
+          summary=dict(count=len(rows),proxy_passes=len(eligible),best=max(eligible,key=lambda r:r['wall_eV_nm']) if eligible else None,qualified=0)
+          print('GS_V317',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Phenomenological circular embedded droplet with uniform photon energy bias, Arrhenius attempt rates, assumed wall tension and bulk free energy. No microscopic derivation, no actual photon coupling or recovery dynamics, no optical response. Assisted rate is conditional on photon energy being available, not an illumination-dependent activation rate.'),open('results/nucleation.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v317-cooperative-nucleation
           path: results/
