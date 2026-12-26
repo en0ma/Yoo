@@ -1,4 +1,4 @@
-name: V24.3.2a passivated fragment SCF recovery
+name: V24.3.2b geometry-gated finite-field diagnostics
 on:
   workflow_dispatch:
   pull_request:
@@ -41,7 +41,94 @@ jobs:
         with:
           name: nonlinear-targets
           path: results/
+  geometry:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        candidate: [GS835-02, GS835-11]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'ase==3.24.0' 'numpy<2' scipy
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51754655025
+          name: ${{ matrix.candidate }}
+          path: prior
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/geometry.log
+          import numpy as np,json
+          from ase import Atom
+          from ase.io import read,write
+          from ase.neighborlist import neighbor_list
+          from scipy.spatial.distance import cdist
+          from scipy.optimize import minimize
+          base=read('prior/relaxed.xyz')
+          base.pbc=(True,True,False)
+          frac=base.get_scaled_positions(wrap=False)
+          cell=base.cell.array.copy()
+          best=None
+          # Search alternative periodic cuts; never silently discard a missing bond.
+          for dx in np.arange(12)/12:
+              for dy in np.arange(12)/12:
+                  a=base.copy()
+                  f=frac.copy()
+                  f[:,:2]=(f[:,:2]+[dx,dy])%1
+                  a.set_scaled_positions(f)
+                  i,j,S=neighbor_list('ijS',a,1.85)
+                  caps=[]; parents=[]
+                  for u,v,s in zip(i,j,S):
+                      if not np.any(s): continue
+                      vec=a.positions[v]+s@cell-a.positions[u]
+                      if abs(vec[2])>0.8: continue
+                      length={'B':1.19,'N':1.02,'C':1.09}[a[u].symbol]
+                      caps.append(a.positions[u]+length*vec/np.linalg.norm(vec))
+                      parents.append(int(u))
+                  if not caps or (sum(a.numbers)+len(caps))%2: continue
+                  p=np.array(caps); core=a.positions.copy()
+                  d=cdist(p,core); d[np.arange(len(p)),parents]=np.inf
+                  hh=cdist(p,p); np.fill_diagonal(hh,np.inf)
+                  score=min(d.min(),hh.min())
+                  if best is None or score>best[0]:
+                      best=(score,a,p,np.array(parents),[float(dx),float(dy)])
+          if best is None: raise RuntimeError('No even-electron terminated cut')
+          score,a,p,parents,offset=best
+          core=a.positions.copy()
+          lengths=np.linalg.norm(p-core[parents],axis=1)
+          def objective(x):
+              q=x.reshape(-1,3)
+              d=cdist(q,core); d[np.arange(len(q)),parents]=10
+              hh=cdist(q,q); np.fill_diagonal(hh,10)
+              bond=np.linalg.norm(q-core[parents],axis=1)-lengths
+              return 100*np.sum(bond**2)+20*np.sum(np.maximum(1.05-d,0)**2)+10*np.sum(np.maximum(1.0-hh,0)**2)+.2*np.sum((q-p)**2)
+          opt=minimize(objective,p.ravel(),method='L-BFGS-B',options={'maxiter':500})
+          q=opt.x.reshape(-1,3)
+          for xyz in q: a.append(Atom('H',xyz))
+          a.pbc=False
+          d=a.get_all_distances(); np.fill_diagonal(d,np.inf)
+          u,v=np.unravel_index(d.argmin(),d.shape)
+          bond_error=float(np.max(abs(np.linalg.norm(q-core[parents],axis=1)-lengths)))
+          rec=dict(offset=offset,caps=len(q),formula=a.get_chemical_formula(),initial_min_nonparent_A=float(score),min_distance_A=float(d.min()),closest_pair=[int(u),int(v)],closest_species=[a[u].symbol,a[v].symbol],max_cap_bond_error_A=bond_error,optimizer_success=bool(opt.success))
+          print('GS_GEOMETRY',json.dumps(rec),flush=True)
+          json.dump(rec,open('results/geometry.json','w'),indent=2)
+          write('results/fragment.extxyz',a)
+          if not opt.success or d.min()<0.8 or bond_error>.12: raise RuntimeError('Geometry gate failed')
+          # Verify nonparent contacts separately, not merely global minimum.
+          nonparent=cdist(q,core); nonparent[np.arange(len(q)),parents]=np.inf
+          if nonparent.min()<0.9: raise RuntimeError('Cap nonparent contact gate failed')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: geometry-${{ matrix.candidate }}
+          path: results/
   static_response:
+    needs: geometry
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
@@ -65,10 +152,8 @@ jobs:
       - run: pip install 'ase==3.24.0' 'numpy<2' 'pyscf==2.8.0' scipy
       - uses: actions/download-artifact@v4
         with:
-          github-token: ${{ github.token }}
-          run-id: 51754655025
-          name: ${{ matrix.candidate }}
-          path: prior
+          name: geometry-${{ matrix.candidate }}
+          path: geometry
       - run: |
           set -o pipefail
           mkdir -p results
@@ -77,32 +162,9 @@ jobs:
           from ase.io import read
           from pyscf import gto,dft,lib
           lib.num_threads(2)
-          a=read('prior/relaxed.xyz')
-          axis=int(os.environ['AXIS']); rep=int(os.environ['REPEAT'])
-          # Finite open-boundary fragment cut from periodic geometry.
-          # Hydrogen edge passivation below; diagnostic only, never a periodic bulk result.
-          a.wrap()
-          reps=[1,1,1]; reps[axis]=rep
-          a=a.repeat(reps)
-          # Cap missing in-plane nearest-neighbour bonds using periodic images.
-          from ase import Atom
-          from ase.neighborlist import neighbor_list
-          a.pbc=(True,True,False)
-          i,j,S=neighbor_list('ijS',a,1.85)
-          caps=[]
-          for u,v,s in zip(i,j,S):
-              if not np.any(s): continue
-              vec=a.positions[v]+s@a.cell.array-a.positions[u]
-              if abs(vec[2])>0.8: continue
-              length={'B':1.19,'N':1.02,'C':1.09}[a[u].symbol]
-              caps.append(a.positions[u]+length*vec/np.linalg.norm(vec))
-          for p in caps: a.append(Atom('H',p))
-          a.pbc=False
-          print('GS_PASSIVATION',json.dumps(dict(hydrogen_caps=len(caps),formula=a.get_chemical_formula())),flush=True)
-          if sum(a.numbers)%2: raise RuntimeError('Odd electron count after passivation; open-shell treatment required')
-          distances=a.get_all_distances()
-          np.fill_diagonal(distances,np.inf)
-          if distances.min()<0.65: raise RuntimeError('Overlapping atoms after passivation')
+          from ase.io import read
+          a=read('geometry/fragment.extxyz')
+          axis=int(os.environ['AXIS']); rep=1
           pos=a.positions-a.positions.mean(axis=0)
           mol=gto.M(atom=list(zip(a.get_chemical_symbols(),pos.tolist())),unit='Angstrom',basis='def2-svp',verbose=4,max_memory=2500)
           mf=dft.RKS(mol).density_fit(); mf.xc='pbe'; mf.grids.level=3
