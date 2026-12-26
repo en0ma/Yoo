@@ -1,4 +1,4 @@
-name: V32.7 direct exchange nonlocal quartic interaction audit
+name: V32.8 compensated interaction kinetic stability
 on:
   workflow_dispatch:
   pull_request:
@@ -3671,4 +3671,45 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v327-quartic-direct-exchange
+          path: results/
+  compensated_kinetic_stability:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/stability.log
+          import numpy as np
+          import itertools,json
+          # Dimensionless scalar Gross-Pitaevskii uniform-state linear stability.
+          # epsilon(q)/Escale = kappa*(qL)^2; nV(q)/Escale = kernel.
+          # Bogoliubov omega^2 = epsilon*(epsilon+2*nV).
+          # This is an effective bosonic model, not an electronic material derivation.
+          x=np.geomspace(1e-5,100,3001)
+          rows=[]
+          for comp,short,kappa,L in itertools.product((.4,.5,.6,.7,.8,.9),(.03,.05,.1,.2,.3),np.geomspace(1e-4,100,61),(.5,1.,1.4125375446,2.,5.,10.)):
+              v0=1-comp
+              v=np.exp(-.5*x*x)-comp*np.exp(-.5*(short*x)**2)
+              stiffness=kappa*x*x+2*v
+              stable=bool(np.min(stiffness)>=-1e-10)
+              # Analytic conservative sufficient bound for all q:
+              # exp(-x^2/2)>=1-x^2/2 and second Gaussian <=1.
+              sufficient=bool(kappa>=1)
+              q=2*np.pi/(np.linspace(400,700,31)*.001)*L*np.sin(np.deg2rad(15))
+              ratio=np.abs((v0+np.exp(-.5*q*q)-comp*np.exp(-.5*(short*q)**2))/v0)
+              worst=float(np.max(ratio))
+              rows.append(dict(compensation=comp,short_scale=short,kappa=float(kappa),length_um=L,min_sampled_stiffness=float(np.min(stiffness)),sampled_stable=stable,analytic_sufficient_stability=sufficient,worst_broadband_cross_self=worst,proxy=bool(stable and worst<=.06246722569464212 and v0>=.1)))
+          passes=[r for r in rows if r['proxy']]
+          stable=[r for r in rows if r['sampled_stable']]
+          summary=dict(count=len(rows),sampled_stable=len(stable),proxy_passes=len(passes),analytic_stable_proxy_passes=sum(r['analytic_sufficient_stability'] for r in passes),best=min(passes,key=lambda r:r['kappa'],default=None),best_stable_cross=min(stable,key=lambda r:r['worst_broadband_cross_self'],default=None),qualified=0)
+          print('GS_V328',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Dimensionless effective scalar bosonic mean-field model, uniform-state linear stability only, 15 degree distinct modes, 31 wavelengths, no microscopic mapping of kinetic scale or nonlinear strength, no finite-temperature or global stability qualification.'),open('results/stability.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v328-compensated-stability
           path: results/
