@@ -1,4 +1,4 @@
-name: V31.1 radiatively constrained collective resonance feasibility
+name: V31.2 self-consistent saturable electric sheet
 on:
   workflow_dispatch:
   pull_request:
@@ -2950,4 +2950,60 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v311-resonance-consistency
+          path: results/
+  self_consistent_sheet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/sheet.log
+          import numpy as np
+          from scipy.optimize import brentq
+          import itertools,json
+          e=1.602176634e-19; hb=1.054571817e-34; me=9.1093837e-31
+          eps=8.8541878128e-12; c=299792458.
+          inventory=6.566072039856357e21
+          rows=[]
+          # Resonant two-level sheet, homogeneous local field, vacuum both sides.
+          # Radiation reaction is included by the sheet boundary condition,
+          # not added again as an independent-domain radiative decay.
+          for fraction,N,wl,width,T1,lux in itertools.product((.001,.01,.1,1.),(1,16,256,4096),(450.,550.,650.),(.001,.01,.1),(1e-9,1e-6,1e-3,.01),(10.,100.,1000.)):
+              omega=2*np.pi*c/(wl*1e-9); mu2=N*hb*e**2/(2*me*omega)
+              T2=1/(1/(2*T1)+width*e/(2*hb))
+              z0=omega*(inventory*fraction/N)*mu2*T2/(eps*c*hb)
+              def solve(I):
+                  s0=mu2*(2*I/(eps*c))*T1*T2/hb**2
+                  # x is local intensity / incident intensity.
+                  def residual(x): return x*(1+z0/(2*(1+s0*x)))**2-1
+                  grid=np.unique(np.r_[0.,np.geomspace(1e-30,1.,180),1.])
+                  roots=[]
+                  for a,b in zip(grid[:-1],grid[1:]):
+                      if residual(a)*residual(b)<0: roots.append(brentq(residual,a,b,xtol=1e-30))
+                      elif residual(b)==0: roots.append(b)
+                  if not roots: raise RuntimeError('no root')
+                  result=[]
+                  for x in roots:
+                      z=z0/(1+s0*x); t=2/(2+z); r=-z/(2+z)
+                      T=t*t;R=r*r;A=1-T-R
+                      # absorbed power equals local dissipative sheet work.
+                      assert abs(A-z*T)<1e-10 and A>=-1e-10
+                      result.append((T,R,A,s0*x/(1+s0*x)))
+                  return result
+              cold=solve(.1/300); hot=solve(lux/300)
+              T=min(v[0] for v in cold); R=min(v[1] for v in hot); A=max(v[2] for v in cold+hot)
+              rows.append(dict(active_fraction=fraction,N=N,wavelength_nm=wl,width_eV=width,T1_s=T1,T2_s=T2,lux=lux,cold_T=T,hot_R=R,max_A=A,max_depletion=max(v[3] for v in hot),cold_roots=len(cold),hot_roots=len(hot),proxy=bool(T>=.95 and R>=.5 and A<=.02)))
+          ref=[r for r in rows if r['lux']==10.]
+          transparent=[r for r in ref if r['cold_T']>=.95]
+          summary=dict(count=len(rows),reference_count=len(ref),transparent_reference=len(transparent),proxy_passes=sum(r['proxy'] for r in rows),best_transparent=max(transparent,key=lambda r:r['hot_R']) if transparent else None,max_reference_depletion=max(r['max_depletion'] for r in ref),qualified=0)
+          print('GS_V312',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Resonant scalar electric sheet in vacuum, mean-field two-level bleaching, assumed nonradiative lifetime and dephasing, no dark modes, no detuning or bilayer interference, sampled root search may miss tangent roots; stability not established. Separate illumination states, not simultaneous selectivity.'),open('results/sheet.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v312-self-consistent-sheet
           path: results/
