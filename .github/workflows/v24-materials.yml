@@ -1,4 +1,4 @@
-name: V29.0 electric sheet conductivity distance and spectral bounds
+name: V29.1 causal oscillator budget linear programming audit
 on:
   workflow_dispatch:
   pull_request:
@@ -1811,4 +1811,54 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v290-conductivity-bound
+          path: results/
+  causal_budget:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/causal.log
+          import numpy as np
+          from scipy.optimize import linprog
+          import itertools,json
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          energies=np.array([.1,.25,.5,1.,1.5,2.,2.5,3.,3.5,4.,5.,6.,8.,10.,15.,20.])
+          def kernel(wl,width):
+              w=2*np.pi*c/(wl*1e-9)
+              return -1j*w[:,None]/c*1e20*e*e/(me*eps)/((energies[None,:]*e/hb)**2-w[:,None]**2-1j*width*e/hb*w[:,None])
+          def spec(z):
+              t=2/(2+z); return abs(t)**2,abs(t-1)**2,1-abs(t)**2-abs(t-1)**2
+          rows=[]
+          for width,T0,R0,sign in itertools.product((.001,.01,.02,.1),(.95,.98,.99),(.25,.5,.75),(-1,1)):
+              k=kernel(np.arange(400.,701.,2.),width); m=len(energies)
+              # Sufficient rectangular cold conductivity constraint.
+              # Hot imaginary magnitude chosen to guarantee R even at
+              # maximum permitted real conductivity. A<=Re(z).
+              remax=.02
+              cold_im=np.sqrt(max(0,4/T0-(2+remax)**2))
+              hot_im=np.sqrt(R0*(2+remax)**2/(1-R0))
+              zero=np.zeros_like(k.real)
+              A=np.vstack([np.c_[k.real,zero],np.c_[k.imag,zero],np.c_[-k.imag,zero],np.c_[zero,k.real],np.c_[zero,-sign*k.imag]])
+              b=np.concatenate([np.full(len(k),remax),np.full(len(k),cold_im),np.full(len(k),cold_im),np.full(len(k),remax),np.full(len(k),-hot_im)])
+              res=linprog(np.r_[np.ones(m),np.zeros(m)],A_ub=A,b_ub=b,A_eq=np.r_[np.ones(m),-np.ones(m)][None,:],b_eq=[0],bounds=(0,None),method='highs')
+              row=dict(width_eV=width,T_target=T0,R_target=R0,sign=sign,lp_success=bool(res.success),status=int(res.status),fine_pass=False)
+              if res.success:
+                  kf=kernel(np.arange(400.,700.0001,.1),width)
+                  xc,xh=res.x[:m],res.x[m:]
+                  tc,rc,ac=spec(kf@xc); th,rh,ah=spec(kf@xh)
+                  row.update(budget_m2=float(xc.sum()*1e20),redistributed_m2=float(np.maximum(xh-xc,0).sum()*1e20),cold_weights_m2=(xc*1e20).tolist(),hot_weights_m2=(xh*1e20).tolist(),cold_min_T=float(min(tc)),hot_min_R=float(min(rh)),max_A=float(max(max(ac),max(ah))),fine_pass=bool(min(tc)>=T0-1e-8 and min(rh)>=R0-1e-8 and max(max(ac),max(ah))<=.02+1e-8))
+              rows.append(row)
+          valid=[r for r in rows if r['fine_pass']]
+          summary=dict(count=len(rows),lp_feasible=sum(r['lp_success'] for r in rows),fine_passes=len(valid),reference_best=min((r for r in valid if r['T_target']==.95 and r['R_target']==.5),key=lambda r:r['budget_m2'],default=None),qualified=0)
+          print('GS_V291',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,energies_eV=energies.tolist(),rows=rows,limitations='Global LP optimum only for finite positive Lorentz basis and sufficient rectangular conductivity constraints on sampled grid. Not a universal lower bound on physical oscillator budget. Equal total strength cold/hot; no microscopic mechanism, simultaneous source selectivity or temperature robustness. Fine grid not continuous proof.'),open('results/causal.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v291-causal-budget
           path: results/
