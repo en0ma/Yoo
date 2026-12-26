@@ -1,4 +1,4 @@
-name: V24.5.2 inverse physical feasibility audit
+name: V24.5.3 oscillator constrained distributed resonance audit
 on:
   workflow_dispatch:
   pull_request:
@@ -41,7 +41,7 @@ jobs:
         with:
           name: nonlinear-targets
           path: results/
-  inverse:
+  constrained:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -53,46 +53,48 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - run: pip install 'numpy<2'
       - run: |
           set -o pipefail
           mkdir -p results
-          python -u - <<'PY' | tee results/inverse.log
-          import math,itertools,json,os
+          python -u - <<'PY' | tee results/constrained.log
+          import numpy as np, itertools, json, os
           T=float(os.environ['TEMPERATURE'])
-          kb=1.380649e-23; c=299792458.; h=6.62607015e-34; e=1.602176634e-19
-          I=10/300; weak=I/100; kt=kb*T
-          # Ideal two-state equilibrium: p=logistic((optical_bias-bias)/kBT).
-          # Necessary differential bias for p_weak<=.05 and p_bright>=.55.
-          logit=lambda p:math.log(p/(1-p))
+          e=1.602176634e-19; me=9.1093837e-31; eps=8.8541878128e-12
+          c=299792458.; hbar=1.054571817e-34; kb=1.380649e-23
+          I=10/300; weak=I/100; required=kb*T*(np.log(.55/.45)-np.log(.05/.95))
+          wl=np.arange(450.,651.,2.)*1e-9; omega=2*np.pi*c/wl
           rows=[]
-          for N,v,g,Q,t,attempt in itertools.product((16,1024,1000000,1000000000),(1e-29,1e-26,1e-23),(1.,1e4,1e8),(10.,100.,10000.),(1e-9,1e-7,1e-5),(1e9,1e12)):
-              delta=2*math.pi*N*v*g*(I-weak)/c
-              required=kt*(logit(.55)-logit(.05))
-              # Independent binary domains: variance of averaged order <=.05^2.
-              domains=math.ceil(.25/.05**2)
-              # Optimistic single-mode critical coupling energy storage estimate.
-              omega=2*math.pi*c/550e-9
-              lifetime=Q/omega
-              g_cap=2*c*lifetime/t
-              bandwidth=550/Q
-              # Arrhenius diagnostic, assuming a single barrier and attempt rate.
-              barrier_response=kt*math.log(attempt*.01)/e
-              barrier_recovery=kt*math.log(attempt*.1)/e
-              # Photon budget per assumed domain footprint at 550 nm in 10 ms.
-              area=N*(.5e-9)**2
-              photons=I*area*.01/(h*c/550e-9)
-              # Single resonance covering 450--650 nm is a deliberately restrictive proxy.
-              bias_ok=delta>=required
-              enhancement_ok=g<=g_cap
-              broadband_single_mode=bandwidth>=200
-              rows.append(dict(N=N,volume_m3=v,enhancement=g,Q=Q,thickness_m=t,attempt_Hz=attempt,required_bias_eV=required/e,bias_ratio=delta/required,required_enhancement=required*c/(2*math.pi*N*v*(I-weak)),enhancement_cap=g_cap,linewidth_nm=bandwidth,storage_lifetime_s=lifetime,max_response_barrier_eV=barrier_response,max_recovery_barrier_eV=barrier_recovery,photons_per_domain_10ms=photons,independent_domains_noise_proxy=domains,bias_ok=bias_ok,enhancement_ok=enhancement_ok,single_mode_bandwidth_ok=broadband_single_mode))
-          # Inverse minimum coupling per site, not a universal material bound.
-          compatible=[r for r in rows if r['bias_ok'] and r['enhancement_ok']]
-          best=max(rows,key=lambda r:r['bias_ratio']*min(1,r['enhancement_cap']/r['enhancement']))
-          print('GS_INVERSE',json.dumps(dict(T_K=T,count=len(rows),required_bias_eV=rows[0]['required_bias_eV'],bias_passes=sum(r['bias_ok'] for r in rows),bias_storage_passes=len(compatible),single_mode_joint_passes=sum(r['single_mode_bandwidth_ok'] for r in compatible),best_storage_limited=best,qualified=0),allow_nan=False))
-          json.dump(dict(rows=rows,limitations='Ideal two-state equilibrium necessary bias for specified order proxy, not reflection. Storage cap is optimistic single-mode estimate, not universal. Photon count is diagnostic, not a required absorption budget. Arrhenius barriers are conditional, not computed material barriers. No source selectivity or material realization.'),open('results/inverse.json','w'),allow_nan=False)
+          # Passive Lorentz oscillator sheet; total oscillator strength per site
+          # is fixed and shared across resonances, not multiplied by their number.
+          for N,pitch,f,nres,center,width,thickness in itertools.product((1024,1000000,1000000000),(.5e-9,5e-9,50e-9),(1.,4.),(1,5,21),(2.3,4.,6.),(.01,.1,.5),(1e-9,1e-7)):
+              energies=np.linspace(center-.4,center+.4,nres) if nres>1 else np.array([center])
+              w0=energies*e/hbar; gamma=width*e/hbar
+              alpha=(e*e/me)*(f/nres)*np.sum(1/(w0[:,None]**2-omega[None,:]**2-1j*gamma*omega[None,:]),axis=0)
+              density=1/pitch**2
+              sheet=density*alpha/eps
+              z=-1j*omega/c*sheet
+              t=2/(2+z); r=t-1
+              trans=abs(t)**2; refl=abs(r)**2; absorb=1-trans-refl
+              assert np.min(absorb)>=-1e-12
+              # Optimistic differential polarizability magnitude: compare this
+              # spectrum with an optically inactive state. Not a derived pair of states.
+              # Local sheet field, no independently assigned enhancement.
+              bias=N*abs(alpha.real)*abs(t)**2*(I-weak)/(2*eps*c)
+              # Thin sheet model only valid when thickness is small vs wavelength.
+              thin=thickness/min(wl)<=.05
+              # Generous coherence requirement, not a computed coherence length.
+              span=np.sqrt(N)*pitch
+              transparent=bool(np.min(trans)>=.95 and np.max(absorb)<=.02)
+              bias_ok=bool(np.min(bias)>=required)
+              rows.append(dict(N=N,pitch_nm=pitch*1e9,span_um=span*1e6,oscillator_strength=f,resonances=nres,center_eV=center,width_eV=width,thickness_nm=thickness*1e9,min_T=float(np.min(trans)),max_A=float(np.max(absorb)),max_R=float(np.max(refl)),min_bias_ratio=float(np.min(bias)/required),max_bias_ratio=float(np.max(bias)/required),max_alpha_volume_m3=float(np.max(abs(alpha))/(4*np.pi*eps)),thin_sheet_valid=bool(thin),transparent=transparent,bias_ok=bias_ok,joint=bool(thin and transparent and bias_ok)))
+          valid=[r for r in rows if r['thin_sheet_valid']]
+          transparent=[r for r in valid if r['transparent']]
+          best=max(valid,key=lambda r:r['min_bias_ratio'])
+          print('GS_CONSTRAINED',json.dumps(dict(T_K=T,count=len(rows),valid_count=len(valid),transparent_count=len(transparent),bias_count=sum(r['bias_ok'] for r in valid),joint_count=sum(r['joint'] for r in valid),best=best,best_transparent=max(transparent,key=lambda r:r['min_bias_ratio']) if transparent else None,qualified=0),allow_nan=False))
+          json.dump(dict(rows=rows,limitations='Passive independent Lorentz oscillators with fixed per-site oscillator budget; differential polarizability is an optimistic inactive-state comparison, not a rigorous bound. Thin free-standing sheet only. No collective Hamiltonian, actual coherence, nonlinear reflection, source selectivity or kinetic validation. Thickness is a validity gate, not a separate optical model.'),open('results/constrained.json','w'),allow_nan=False)
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: inverse-${{ matrix.temperature }}
+          name: constrained-${{ matrix.temperature }}
           path: results/
