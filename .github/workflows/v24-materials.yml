@@ -1,4 +1,4 @@
-name: V25.5 coherent nonlinear Fourier channel scattering
+name: V25.6 diffraction concentration and material requirements
 on:
   workflow_dispatch:
   pull_request:
@@ -360,4 +360,45 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v255-coherent
+          path: results/
+  physical:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/physical.log
+          import math,itertools,json
+          c=299792458.; eps=8.8541878128e-12
+          rows=[]
+          # Optimistic circular aperture and diffraction-limited Airy spot.
+          # Extended incoherent source broadens the spot; area model is a
+          # heuristic, not a rigorous radiance bound or high-NA lens design.
+          for wl,D,F,theta,lux,d in itertools.product((450e-9,550e-9,650e-9),(1e-6,10e-6,100e-6,1e-3),(.5,1.,2.,5.),(.0001,.001,.01,.1),(10.,100.,1000.),(1e-9,1e-7,1e-6)):
+              f=F*D
+              na=math.sin(math.atan(D/(2*f)))
+              airy=.61*wl/na
+              spot2=airy**2+(f*math.tan(theta))**2
+              concentration=(D/2)**2/spot2
+              I=lux/300*concentration
+              k=2*math.pi/wl
+              # Same lossless sheet target as V24.3.1, at concentrated intensity.
+              chi3=(2/k)/(.75*I/(eps*c))
+              # Equivalent bulk susceptibility only for thin uniform sheet.
+              bulk=chi3/d
+              thin=d<=.05*wl
+              rows.append(dict(wavelength_nm=wl*1e9,aperture_um=D*1e6,f_number=F,source_half_angle_rad=theta,lux=lux,active_thickness_nm=d*1e9,relay_length_um=4*f*1e6,NA=na,spot_radius_um=math.sqrt(spot2)*1e6,concentration=concentration,required_sheet_chi3=chi3,required_bulk_chi3=bulk,thin_valid=thin,ratio_to_previous_dynamic_reference=chi3/5.120116599690257e-26))
+          valid=[r for r in rows if r['thin_valid']]
+          best=min(valid,key=lambda r:r['required_sheet_chi3'])
+          best10=min((r for r in valid if r['lux']==10),key=lambda r:r['required_sheet_chi3'])
+          summary=dict(count=len(rows),thin_count=len(valid),best=best,best10lux=best10,reference_passes=sum(r['ratio_to_previous_dynamic_reference']<=1 for r in valid),qualified=0)
+          print('GS_V256',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Optimistic diffraction spot area concentration; no throughput, aberration, vector propagation, spectral recombination or physical nonlinear film. Source angular radius independent of illuminance. Previous dynamic reference is a model value, not a universal bound. Fourier optics reference https://www.nat.vu.nl/~tvisser/PCFourierOptics.pdf'),open('results/physical.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v256-physical
           path: results/
