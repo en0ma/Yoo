@@ -1,4 +1,4 @@
-name: V31.5 analytic cooperative population feasibility
+name: V31.6 microscopic cooperative domain packing and coupling audit
 on:
   workflow_dispatch:
   pull_request:
@@ -3164,4 +3164,41 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v315-analytic-window
+          path: results/
+  microscopic_domain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/microscopic.log
+          import numpy as np
+          import itertools,json
+          F=312485424.26550585; radius=1.230798970617007e-7
+          area=np.pi*radius**2; hb=6.582119569e-16; kb=8.617333262e-5
+          rows=[]
+          for pitch,ne,usable,J,width in itertools.product((.2,.3,.5), (1,4,8,16),(.1,.5,1.),(.01,.1,1.),(1e-6,1e-4,.001,.01)):
+              a=pitch*1e-9
+              sites=int(np.ceil(F/(ne*usable)))
+              layers=int(np.ceil(sites*a*a/area))
+              thickness=layers*a
+              # Nearest-neighbor tight-binding upper group velocity in one axis.
+              v=2*J*a/hb; T2=2*hb/width; ell=v*T2
+              # Coherence across diameter is a diagnostic for a coherent mechanism,
+              # not a necessary condition for all population transport mechanisms.
+              travel=2*radius/v
+              energy_per_site=2./sites
+              rows.append(dict(pitch_nm=pitch,electrons_per_site=ne,usable_fraction=usable,coupling_eV=J,width_eV=width,sites=sites,layers=layers,thickness_nm=float(thickness*1e9),velocity_m_s=v,coherence_length_m=ell,crossing_time_s=travel,free_energy_per_site_eV=energy_per_site,thermal_ratio=energy_per_site/(kb*358.15),size_parameter_400nm=2*np.pi*radius/400e-9,packing_proxy=bool(thickness<=20e-9),coherence_proxy=bool(ell>=2*radius),joint_proxy=bool(thickness<=20e-9 and ell>=2*radius)))
+          eligible=[r for r in rows if r['joint_proxy']]
+          summary=dict(count=len(rows),packing_passes=sum(r['packing_proxy'] for r in rows),coherence_passes=sum(r['coherence_proxy'] for r in rows),joint_passes=len(eligible),best=min(eligible,key=lambda r:(r['thickness_nm'],-r['width_eV'],r['coupling_eV'])) if eligible else None,qualified=0)
+          print('GS_V316',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Ideal square packing and directional TRK inventory proxy, nearest-neighbor band velocity and homogeneous coherence diagnostic. No atomic Hamiltonian, collective activation energy derivation, scattering calculation or simultaneous optical selectivity. Size parameter alone does not predict haze; free energy divided by sites is not a microscopic barrier.'),open('results/microscopic.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v316-microscopic-domain
           path: results/
