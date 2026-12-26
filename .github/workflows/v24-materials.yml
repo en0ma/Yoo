@@ -1,4 +1,4 @@
-name: V29.8 electric magnetic sheet angular feasibility
+name: V29.9 causal electric magnetic broadband inverse design
 on:
   workflow_dispatch:
   pull_request:
@@ -2204,4 +2204,65 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v298-electric-magnetic
+          path: results/
+  causal_em:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/causal-em.log
+          import numpy as np
+          from scipy.optimize import linprog
+          import itertools,json
+          energies=np.array([.1,.25,.5,1.,1.5,2.,2.5,3.,3.5,4.,5.,6.,8.,10.,15.,20.,30.,50.])
+          def kernel(wl,width):
+              E=1239.841984/wl[:,None]
+              return -1j*E/(energies[None,:]**2-E**2-1j*width*E)
+          def scatter(y,s,z,m):
+              a=y+z/2; b=s+z/2; cc=1+m*y/2; d=-1-m*s/2
+              f=y-z/2; g=-1+m*y/2
+              det=a*d-b*cc
+              r=(f*d-b*g)/det; t=(a*g-f*cc)/det
+              R=abs(r)**2; T=s/y*abs(t)**2
+              return T,R,1-T-R
+          rows=[]
+          for width,target,tol in itertools.product((.001,.01,.02,.1),(.83,1.,1.25,1.5),(.05,.1,.2)):
+              k=kernel(np.arange(400.,701.,2.),width); n=len(energies); zero=np.zeros_like(k.real)
+              weights=[]
+              for sign in (1,-1):
+                  # Each channel independently conserves its total oscillator weight.
+                  # Cold near zero; hot approximates opposite reactive signs.
+                  A=np.vstack([np.c_[k.real,zero],np.c_[k.imag,zero],np.c_[-k.imag,zero],np.c_[zero,k.real],np.c_[zero,sign*k.imag],np.c_[zero,-sign*k.imag]])
+                  b=np.concatenate([np.full(len(k),.002),np.full(len(k),.02),np.full(len(k),.02),np.full(len(k),.002),np.full(len(k),target*(1+tol)),np.full(len(k),-target*(1-tol))])
+                  res=linprog(np.r_[np.ones(n),np.zeros(n)],A_ub=A,b_ub=b,A_eq=np.r_[np.ones(n),-np.ones(n)][None,:],b_eq=[0],bounds=(0,None),method='highs')
+                  weights.append(res.x if res.success else None)
+              row=dict(width_eV=width,target=target,tolerance=tol,lp_feasible=all(x is not None for x in weights),fine_pass=False)
+              if row['lp_feasible']:
+                  kf=kernel(np.arange(400.,700.0001,.1),width)
+                  zc,zh=kf@weights[0][:n],kf@weights[0][n:]
+                  mc,mh=kf@weights[1][:n],kf@weights[1][n:]
+                  for ns in (1.,1.5):
+                      ts=[];rs=[];aa=[]
+                      for angle,pol in itertools.product(range(0,76,15),('TE','TM')):
+                          q=np.sin(np.deg2rad(angle)); a=np.sqrt(1-q*q); b=np.sqrt(ns*ns-q*q)
+                          y,s=(a,b) if pol=='TE' else (1/a,ns*ns/b)
+                          tc,rc,ac=scatter(y,s,zc,mc); th,rh,ah=scatter(y,s,zh,mh)
+                          assert min(ac)>-1e-8 and min(ah)>-1e-8
+                          ts.append(float(min(tc/(4*y*s/(y+s)**2))));rs.append(float(min(rh)));aa.append(float(max(max(ac),max(ah))))
+                      row[str(ns)]=dict(min_T=min(ts),min_R=min(rs),max_A=max(aa),proxy=min(ts)>=.95 and min(rs)>=.5 and max(aa)<=.02)
+                  row.update(electric_budget=float(sum(weights[0][:n])),magnetic_budget=float(sum(weights[1][:n])),weights=[x.tolist() for x in weights],fine_pass=row['1.5']['proxy'])
+              rows.append(row)
+          valid=[r for r in rows if r['fine_pass']]
+          summary=dict(count=len(rows),lp_feasible=sum(r['lp_feasible'] for r in rows),glass_passes=len(valid),best=min(valid,key=lambda r:r['electric_budget']+r['magnetic_budget'],default=None),qualified=0)
+          print('GS_V299',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,energies_eV=energies.tolist(),limitations='Independent positive Lorentz electric and magnetic normalized response channels, conserved weights per channel. Flat response target is sufficient not necessary. Magnetic oscillator budget has no established microscopic conversion. No simultaneous illumination or intrinsic nonlinear mechanism. Sampled frequencies and angles only.'),open('results/causal-em.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v299-causal-em
           path: results/
