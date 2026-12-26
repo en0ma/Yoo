@@ -1,4 +1,4 @@
-name: V27.2 self consistent population sheet density screening
+name: V27.3 refined population optics and transient validation
 on:
   workflow_dispatch:
   pull_request:
@@ -957,4 +957,68 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v272-density
+          path: results/
+  refined_population:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/refined.log
+          import numpy as np
+          from scipy.optimize import brentq
+          from scipy.integrate import solve_ivp
+          import itertools,json,math
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          w=2*np.pi*c/(np.arange(450,651,2)*1e-9)
+          rows=[]
+          for N,M,E0,E1,width,tau in itertools.product((7e19,1e20,1.3e20),(5e7,1e8,2e8),(10.,12.,15.),(.5,1.,1.5),(.005,.01,.02),(.0005,.001,.002)):
+              def alpha(E):
+                  return e*e*16/(me*eps)/((E*e/hb)**2-w*w-1j*width*e/hb*w)
+              a,b=alpha(E0),alpha(E1)
+              # x=M*p improves numerical conditioning at tiny populations.
+              def spec(x):
+                  cov=-np.expm1(-max(0.,x))
+                  t=2/(2-1j*w/c*N*(a+cov*(b-a)))
+                  T=abs(t)**2; R=abs(t-1)**2; A=1-T-R
+                  assert np.min(A)>=-1e-9
+                  return T,R,np.maximum(A,0)
+              def rhs(x,lux):
+                  return float(M*lux/300/N*np.mean(spec(x)[2]/(hb*w))*(1-x/M)-x/tau)
+              grid=np.r_[0.,np.geomspace(1e-10,M,180)]
+              def roots(lux):
+                  vals=[rhs(x,lux) for x in grid]
+                  return [(brentq(lambda x:rhs(x,lux),l,r,xtol=1e-14),fl>0) for l,r,fl,fr in zip(grid[:-1],grid[1:],vals[:-1],vals[1:]) if fl*fr<0]
+              weak,bright=roots(.1),roots(10.)
+              if not weak or not bright: continue
+              x0,x1=weak[0][0],bright[0][0]
+              sw,sb=spec(x0),spec(x1)
+              T=float(min(sw[0])); R=float(min(sb[1])); A=float(max(max(sw[2]),max(sb[2])))
+              unique=len(weak)==len(bright)==1 and weak[0][1] and bright[0][1]
+              optical=bool(unique and T>=.95 and R>=.5 and A<=.02)
+              on=off=None
+              if optical:
+                  def settle(start,end,lux,limit):
+                      ts=np.linspace(0,limit,501)
+                      sol=solve_ivp(lambda t,y:[rhs(y[0],lux)],(0,limit),[start],t_eval=ts,rtol=1e-8,atol=1e-12,method='LSODA')
+                      if not sol.success: return None
+                      err=abs(sol.y[0]-end); tol=.01*max(abs(start-end),1e-12)
+                      bad=np.flatnonzero(err>tol)
+                      i=int(bad[-1]+1) if len(bad) else 0
+                      return float(ts[i]) if i<len(ts) else None
+                  on=settle(x0,x1,10.,.01); off=settle(x1,x0,.1,.1)
+              rows.append(dict(N=N,M=M,E0=E0,E1=E1,width=width,tau=tau,weak_coverage=float(-np.expm1(-x0)),bright_coverage=float(-np.expm1(-x1)),min_weak_T=T,min_bright_R=R,max_A=A,unique=bool(unique),optical_pass=optical,on_s=on,off_s=off,joint_proxy=bool(optical and on is not None and off is not None)))
+          passes=[r for r in rows if r['joint_proxy']]
+          eligible=[r for r in rows if r['unique'] and r['min_weak_T']>=.95 and r['max_A']<=.02]
+          summary=dict(count=len(rows),optical_passes=sum(r['optical_pass'] for r in rows),joint_proxy_passes=len(passes),best=max(eligible,key=lambda r:r['min_bright_R'],default=None),best_joint=max(passes,key=lambda r:r['min_bright_R'],default=None),qualified=0)
+          print('GS_V273',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Assumed oscillator strengths and collective domain sizes; no atomistic mapping. Sampled roots not proof of uniqueness. Population settling not necessarily optical settling. Separate illumination states, no simultaneous source preservation. Thin sheet approximation and unity excitation yield optimistic.'),open('results/refined.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v273-refined
           path: results/
