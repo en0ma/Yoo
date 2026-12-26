@@ -1,4 +1,4 @@
-name: V32.9 broadband angular minimax compensated interaction
+name: V33.0 dimensional kinetic and optical strength consistency
 on:
   workflow_dispatch:
   pull_request:
@@ -3756,4 +3756,37 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v329-angular-minimax
+          path: results/
+  dimensional_interaction_consistency:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/dimensional.log
+          import math,itertools,json
+          h=1.054571817e-34; e=1.602176634e-19; me=9.1093837e-31; c=299792458.; eps=8.8541878128e-12
+          # Optimistic independent bosonic excitations with areal density
+          # n=absorbed photon flux times lifetime. For kappa=1,
+          # n*Vscale <= hbar^2/(2*m*L^2).
+          # Compare maximum self energy shift to assumed optical linewidth.
+          # This is a resonance-shift diagnostic, not a reflectance prediction.
+          rows=[]
+          for L,comp,mass,A,tau,width in itertools.product((180.28222761,46.67192648,25.37529345,13.64936709,5.94260339,3.15371225,2.18067720),(.5,.504632574),(.00001,.0001,.001,.01,.1,1.),(.001,.01,.02),(1e-9,1e-6,1e-3,.01),(1e-6,1e-4,.001,.01)):
+              flux=(10/300)/(h*2*math.pi*c/550e-9)
+              n=flux*A*tau
+              kinetic=h*h/(2*mass*me*(L*1e-6)**2)/e
+              shift=(1-comp)*kinetic
+              rows.append(dict(length_um=L,compensation=comp,mass_me=mass,absorption=A,lifetime_s=tau,linewidth_eV=width,density_m2=n,max_interaction_eV_m2=kinetic/n,max_self_shift_eV=shift,shift_linewidth_ratio=shift/width,proxy=shift>=width))
+          passes=[r for r in rows if r['proxy']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),wide_angle_passes=sum(r['length_um']>180 for r in passes),best=max(rows,key=lambda r:r['shift_linewidth_ratio']),best_wide_angle=max((r for r in rows if r['length_um']>180),key=lambda r:r['shift_linewidth_ratio']),qualified=0)
+          print('GS_V330',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Optimistic parabolic bosonic dispersion and kappa=1 sufficient stability criterion, fixed absorption and unit excitation yield, assumed linewidth independent of mass and lifetime. Shift of one linewidth is a diagnostic only, not an optical pass. No oscillator strength, radiative consistency, actual material or simultaneous scattering solution.'),open('results/dimensional.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v330-dimensional-interaction
           path: results/
