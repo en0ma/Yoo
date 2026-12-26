@@ -1,4 +1,4 @@
-name: V29.2 atomic packing and oscillator sum rule feasibility
+name: V29.3 finite thickness dispersive film angular optical audit
 on:
   workflow_dispatch:
   pull_request:
@@ -1895,4 +1895,53 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v292-atomic-budget
+          path: results/
+  finite_film:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/film.log
+          import numpy as np
+          import itertools,json
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          wl=np.arange(400.,700.0001,.5)*1e-9; w=2*np.pi*c/wl
+          models={'causal':(.01,[(.25,1.4003898035024791e20),(10.,2.8316657021876904e21)],[(2.,2.439691491300289e16),(2.5,1.933400837925973e16),(4.,8.516499505810048e20),(5.,2.1200110010336414e21)]),'local':(.02,[(10.,1e21)],[(10.,1e21-5.615275669869559e20),(2.,5.615275669869559e20)])}
+          def chi(osc,width):
+              return sum(F*e*e/(me*eps)/((E*e/hb)**2-w*w-1j*width*e/hb*w) for E,F in osc)
+          def film(ch,d,ns,angle,pol):
+              q=np.sin(np.deg2rad(angle)); kz0=np.sqrt(1-q*q); kzs=np.sqrt(ns*ns-q*q)
+              ef=1+ch/d; kzf=np.sqrt(ef-q*q+0j)
+              if pol=='TE': y0,ys,yf=kz0,kzs,kzf
+              else: y0,ys,yf=1/kz0,ns*ns/kzs,ef/kzf
+              r01=(y0-yf)/(y0+yf); r12=(yf-ys)/(yf+ys)
+              p=np.exp(1j*w/c*kzf*d); den=1+r01*r12*p*p
+              r=(r01+r12*p*p)/den
+              t=(2*y0/(y0+yf))*(2*yf/(yf+ys))*p/den
+              R=abs(r)**2; T=ys/y0*abs(t)**2; A=1-R-T
+              assert min(A)>-1e-8
+              return T,R,A
+          rows=[]
+          for (name,(width,cold,hot)),d,ns,angle,pol in itertools.product(models.items(),(.4,1.6,5.,10.,20.,50.,100.),(1.,1.5),(0,15,30,45,60,75),('TE','TM')):
+              tc,rc,ac=film(chi(cold,width),d*1e-9,ns,angle,pol)
+              th,rh,ah=film(chi(hot,width),d*1e-9,ns,angle,pol)
+              baseline=film(np.zeros_like(w),d*1e-9,ns,angle,pol)[0]
+              rel=float(min(tc/baseline)); R=float(min(rh)); A=float(max(max(ac),max(ah)))
+              rows.append(dict(model=name,thickness_nm=d,substrate_index=ns,angle_deg=angle,polarization=pol,cold_min_absolute_T=float(min(tc)),cold_min_relative_T=rel,hot_min_R=R,max_A=A,proxy=bool(rel>=.95 and R>=.5 and A<=.02)))
+          groups=[]
+          for name,d,ns in itertools.product(models,(.4,1.6,5.,10.,20.,50.,100.),(1.,1.5)):
+              subset=[r for r in rows if (r['model'],r['thickness_nm'],r['substrate_index'])==(name,d,ns)]
+              groups.append(dict(model=name,thickness_nm=d,substrate_index=ns,passes=sum(r['proxy'] for r in subset),all_angles=all(r['proxy'] for r in subset),min_relative_T=min(r['cold_min_relative_T'] for r in subset),min_R=min(r['hot_min_R'] for r in subset),max_A=max(r['max_A'] for r in subset)))
+          summary=dict(count=len(rows),proxy_passes=sum(r['proxy'] for r in rows),all_angle_passes=sum(g['all_angles'] for g in groups),best_group=max(groups,key=lambda g:(g['passes'],g['min_R'])),qualified=0)
+          print('GS_V293',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,groups=groups,limitations='Isotropic homogeneous Lorentz film in vacuum on lossless semi-infinite substrate; fixed sheet oscillator budget divided by thickness. No rear glass interface, microscopic packing consistency, simultaneous illumination, nonlinear response or temperature. Relative transmission versus bare interface, absolute reflection. Sampled wavelengths and angles only. No material qualification.'),open('results/film.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v293-finite-film
           path: results/
