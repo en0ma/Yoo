@@ -1,4 +1,4 @@
-name: V30.5 physical geometry thermal orbital scaling
+name: V30.6 electric bilayer emergent magnetic response audit
 on:
   workflow_dispatch:
   pull_request:
@@ -2576,4 +2576,64 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v305-orbital-scaling
+          path: results/
+  electric_bilayer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/electric-bilayer.log
+          import numpy as np
+          from scipy.optimize import minimize
+          import itertools,json
+          energies=np.array([.1,.5,1.,1.5,3.5,4.,6.,10.,20.,50.]); n=len(energies)
+          def evaluate(x,wl,d,width):
+              E=1239.841984/wl[:,None]
+              k=-1j*E/(energies**2-E**2-1j*width*E)
+              q=np.sin(np.deg2rad(np.arange(0,76,15)))[:,None]
+              a=np.sqrt(1-q*q); b=np.sqrt(2.25-q*q)
+              y=np.r_[a,1/a]; s=np.r_[b,2.25/b]
+              phase=2*np.pi*d*a/wl; phase=np.r_[phase,phase]
+              # Transfer matrix maps right fields to left, exp(-i omega t).
+              p=np.cos(phase); u=-1j*np.sin(phase)/y; v=-1j*y*np.sin(phase)
+              out=[]
+              for z1,z2 in ((k@x[:n],k@x[2*n:3*n]),(k@x[n:2*n],k@x[3*n:])):
+                  A=p+u*z2; B=u; C=z1*A+v+p*z2; D=z1*u+p
+                  den=y*(A+B*s)+C+D*s
+                  t=2*y/den; r=(y*(A+B*s)-C-D*s)/den
+                  T=s/y*abs(t)**2; R=abs(r)**2
+                  out.append((T,R,1-T-R))
+              return out[0][0]/(4*y*s/(y+s)**2),out[1][1],out[0][2],out[1][2]
+          eq=np.zeros((2,4*n));eq[0,:n]=1;eq[0,n:2*n]=-1;eq[1,2*n:3*n]=1;eq[1,3*n:]=-1
+          rows=[]
+          for d,width,budget in itertools.product((5.,20.,100.),(.001,.02),(10.,100.)):
+              wl=np.arange(400.,701.,10.)
+              def loss(x):
+                  t,r,a,b=evaluate(x,wl,d,width)
+                  v=np.concatenate([(t-.95).ravel(),(r-.5).ravel(),(.02-a).ravel(),(.02-b).ravel()])
+                  return float(np.mean(np.minimum(v,0)**2)+1e-10*np.sum(x*x))
+              starts=[]
+              for seed in range(2):
+                  rng=np.random.default_rng(seed); x=np.zeros((4,n))
+                  for i in (0,2):
+                      x[i,-1]=budget/4; x[i+1]=rng.dirichlet(np.ones(n))*budget/4
+                  res=minimize(loss,x.ravel(),method='SLSQP',bounds=[(0,budget)]*(4*n),constraints=[{'type':'eq','fun':lambda x:eq@x},{'type':'ineq','fun':lambda x:budget-x.reshape(4,n)[::2].sum()}],options={'maxiter':150,'ftol':1e-12})
+                  x=res.x;t,r,a,b=evaluate(x,np.arange(400.,700.0001,.2),d,width)
+                  T=float(t.min());R=float(r.min());A=float(max(a.max(),b.max()))
+                  conserved=bool(max(abs(eq@x))<1e-6 and x.reshape(4,n)[::2].sum()<=budget+1e-6)
+                  violation=max(0,.95-T,.5-R,A-.02)
+                  starts.append(dict(seed=seed,min_T=T,min_R=R,max_A=A,violation=violation,conserved=conserved,proxy=bool(conserved and violation<=1e-7),weights=x.tolist()))
+              rows.append(dict(separation_nm=d,width_eV=width,budget=budget,best=min(starts,key=lambda r:(not r['conserved'],r['violation'])),starts=starts))
+          summary=dict(count=len(rows),proxy_passes=sum(r['best']['proxy'] for r in rows),best=min(rows,key=lambda r:(not r['best']['conserved'],r['best']['violation'])),qualified=0)
+          print('GS_V306',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Two passive electric sheets separated by vacuum on glass, exact planar transfer matrix, independent conserved Lorentz budgets, nonconvex sampled optimization. No intrinsic brightness mechanism or simultaneous illumination. Separation is not atomic film thickness. No universal infeasibility certificate.'),open('results/electric-bilayer.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v306-electric-bilayer
           path: results/
