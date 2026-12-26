@@ -1,4 +1,4 @@
-name: V26.1 resonator branch accessibility and hysteresis audit
+name: V26.2 coupled bright dark nonlinear resonance screening
 on:
   workflow_dispatch:
   pull_request:
@@ -511,4 +511,71 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v261-branch
+          path: results/
+  coupled_resonance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/coupled.log
+          import numpy as np,itertools,json
+          from scipy.optimize import root
+          # Reciprocal two-port bright mode coupled to a dark Kerr mode.
+          # Time normalized to bright amplitude decay; incident power normalized.
+          # Conservative self-Kerr shifts, no imposed nonlinear loss.
+          rows=[]
+          for db,dd,J,gd,kb,kd in itertools.product((0.,3.,6.),(-3.,0.,3.),(.5,2.,5.),(.01,.1),(0.,1.),(-1.,1.)):
+              ge=.995
+              def unpack(v): return v[:2]+1j*v[2:]
+              def pack(z): return np.r_[z.real,z.imag]
+              def fun(v,p):
+                  b,d=unpack(v)
+                  return pack(np.array([(-1+1j*(db-kb*abs(b)**2))*b+1j*J*d+np.sqrt(ge*p),(-gd+1j*(dd-kd*abs(d)**2))*d+1j*J*b]))
+              def jac(v,p):
+                  h=1e-5
+                  return np.column_stack([(fun(v+e*h,p)-fun(v-e*h,p))/(2*h) for e in np.eye(4)])
+              def solve(p,v):
+                  s=root(fun,v,args=(p,),tol=1e-10)
+                  if np.linalg.norm(fun(s.x,p))>1e-7: return None
+                  b,d=unpack(s.x)
+                  r=-np.sqrt(ge)*b/np.sqrt(p); t=1+r
+                  R=float(abs(r)**2); T=float(abs(t)**2); A=1-R-T
+                  expected=2*((1-ge)*abs(b)**2+gd*abs(d)**2)/p
+                  if abs(A-expected)>1e-6 or A< -1e-7: return None
+                  eig=np.linalg.eigvals(jac(s.x,p))
+                  return s.x,R,T,A,float(max(eig.real))
+              powers=np.geomspace(1e-7,1e4,181)
+              def sweep(ps,v):
+                  out={}
+                  for p in ps:
+                      s=solve(p,v)
+                      if s is None: break
+                      v=s[0]; out[float(p)]=s
+                  return out
+              up=sweep(powers,np.zeros(4))
+              down=sweep(powers[::-1],up[float(powers[-1])][0]) if len(up)==len(powers) else {}
+              cold=up.get(float(powers[0]))
+              hits=[]; mismatch=0.; unstable=0
+              for p in powers:
+                  u=up.get(float(p)); v=down.get(float(p))
+                  if u is None or v is None: continue
+                  mismatch=max(mismatch,abs(u[1]-v[1]),abs(u[2]-v[2]))
+                  unstable+=int(max(u[4],v[4])>=0)
+                  if cold and cold[2]>=.95 and min(u[1],v[1])>=.5 and max(u[3],v[3])<=.02 and max(u[4],v[4])<0 and abs(u[1]-v[1])<=.01:
+                      hits.append(float(p))
+              complete=len(up)==len(down)==len(powers)
+              rows.append(dict(bright_detuning=db,dark_detuning=dd,coupling=J,dark_decay=gd,bright_kerr=kb,dark_kerr=kd,cold_T=None if cold is None else cold[2],up_points=len(up),down_points=len(down),max_branch_mismatch=mismatch,unstable_points=unstable,passing_points=len(hits),first_passing_drive=min(hits,default=None),proxy_pass=bool(complete and hits and mismatch<=.01 and unstable==0)))
+          passes=[r for r in rows if r['proxy_pass']]
+          summary=dict(count=len(rows),complete=sum(r['up_points']==r['down_points']==181 for r in rows),cold_transparent=sum(r['cold_T'] is not None and r['cold_T']>=.95 for r in rows),pointwise_passes=sum(r['passing_points']>0 for r in rows),proxy_passes=len(passes),best=min(passes,key=lambda r:r['first_passing_drive'],default=None),qualified=0)
+          print('GS_V262',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Dimensionless two-mode temporal coupled-mode steady-state continuation with numerical local Jacobian. Root continuation may miss disconnected branches and does not prove global monostability. No time-domain switching, absolute material calibration, simultaneous probe or broadband qualification.'),open('results/coupled.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v262-coupled
           path: results/
