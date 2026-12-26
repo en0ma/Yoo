@@ -1,4 +1,4 @@
-name: V31.9 continuous kinetic feasibility bounds
+name: V32.0 bosonic bath relaxation feasibility
 on:
   workflow_dispatch:
   pull_request:
@@ -3340,4 +3340,46 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v319-kinetic-bound
+          path: results/
+  bosonic_relaxation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/relaxation.log
+          import numpy as np
+          import itertools,json
+          kb=8.617333262e-5; e=1.602176634e-19
+          inventory=6.566072039856357e21; target=3.013427677836008e21/inventory
+          photon=1239.841984/550; flux=(10/300)/(photon*e)
+          rows=[]
+          # Phenomenological two-level bath with detailed balance.
+          # Gamma0 is an assumed spontaneous rate, not derived from oscillator strength.
+          for G,gamma,A,q,F in itertools.product((.03,.1,.2,.3,.6,1.,2.),(100.,200.,300.,500.,1000.,3000.),(.001,.01,.02),(.1,.5,1.),np.geomspace(1e8,1e12,161)):
+              vals=[]
+              for T in (253.15,298.15,358.15):
+                  n=1/np.expm1(G/(kb*T))
+                  up=gamma*n; down=gamma*(1+n)
+                  arrival=flux*A*q*F/inventory
+                  def p(rate):
+                      return (up+rate)/(up+rate+down)
+                  p0=p(arrival*.01); p1=p(arrival)
+                  vals.append((p0,p1-p0,np.log(10)/(up+arrival+down),np.log(10)/(up+.01*arrival+down)))
+              cold=max(v[0] for v in vals); red=min(v[1] for v in vals)
+              rise=max(v[2] for v in vals); rec=max(v[3] for v in vals)
+              radius=np.sqrt(F/(np.pi*inventory))
+              rows.append(dict(gap_eV=G,spontaneous_rate_s=gamma,absorption=A,yield_proxy=q,domain_strength=float(F),radius_m=float(radius),max_cold=cold,min_redistribution=red,max_rise90_s=rise,max_recovery90_s=rec,proxy=bool(cold<=.01 and red>=target and rise<=.01 and rec<=.1)))
+          passes=[r for r in rows if r['proxy']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),best=min(passes,key=lambda r:r['domain_strength']) if passes else None,qualified=0)
+          print('GS_V320',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Phenomenological bosonic bath detailed balance with independent assumed spontaneous rate and photon yield; no microscopic coupling, multiphonon spectral density, radiative sum rule or simultaneous optical selectivity. Full domain oscillator redistribution assumed.'),open('results/relaxation.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v320-bosonic-relaxation
           path: results/
