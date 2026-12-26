@@ -1,4 +1,4 @@
-name: V28.6 long range dipolar interaction and thermal energy audit
+name: V28.7 collective photonic mediation and saturation scaling
 on:
   workflow_dispatch:
   pull_request:
@@ -1649,4 +1649,38 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v286-dipolar
+          path: results/
+  collective_photonic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/photonic.log
+          import math,itertools,json
+          hbar=1.054571817e-34; c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19
+          N=1.3e20; target=4.374749498997996
+          rows=[]
+          for L,wl,d,er,depth,n in itertools.product((10e-6,100e-6,1e-3),(450e-9,550e-9,650e-9),(.1,1.,5.),(1.,4.,10.),(.1,1.,10.),(1,15,100)):
+              area=math.pi*L*L; M=area*N; omega=2*math.pi*c/wl
+              V=area*depth*wl
+              g=d*e*1e-10*math.sqrt(hbar*omega/(2*eps*er*V))/e
+              G=g*math.sqrt(M)
+              # Resonant independent two-level ensemble, prescribed
+              # population difference M-2n. Stable difference formula.
+              shift=G*(2*n/M)/(1+math.sqrt(1-2*n/M))
+              energy=hbar*omega/e
+              valid=G/energy<=.1
+              rows.append(dict(radius_m=L,wavelength_m=wl,dipole_eA=d,relative_permittivity=er,mode_depth_wavelengths=depth,mode_volume_m3=V,sites=M,excitations=n,single_coupling_eV=g,collective_coupling_eV=G,linear_splitting_eV=2*G,population_polariton_shift_eV=shift,shift_to_previous_target=shift/target,rwa_proxy=valid,diagnostic_shift_pass=valid and shift>=target))
+          valid=[r for r in rows if r['rwa_proxy']]
+          summary=dict(count=len(rows),rwa_proxy_count=len(valid),diagnostic_shift_passes=sum(r['diagnostic_shift_pass'] for r in rows),best_valid=max(valid,key=lambda r:r['population_polariton_shift_eV'],default=None),max_collective_coupling_eV=max(r['collective_coupling_eV'] for r in rows),qualified=0)
+          print('GS_V287',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Resonant uniform Tavis-Cummings linearized population difference model; no full quantum few-excitation spectrum, losses, oscillator-strength consistency, mode engineering, pump power, broadband optical response or probe selectivity. Previous Lorentz transition shift is a diagnostic scale, not a universal polariton requirement. RWA threshold illustrative. No material qualification.'),open('results/photonic.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v287-collective-photonic
           path: results/
