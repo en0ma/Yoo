@@ -1,4 +1,4 @@
-name: V24.4.3 dynamic density matrix and mode coupling
+name: V24.4.3a dynamic response serialization fix
 on:
   workflow_dispatch:
   pull_request:
@@ -111,10 +111,14 @@ jobs:
               assert max(abs(np.trace(v.reshape((n,n),order='F'))) for v in (r1,r2,r3))<1e-7
               if angle==0: assert abs(crosschi-2*cubic)<1e-8*max(abs(cubic),1e-100)
               rows.append(dict(N=N,gap_eV=gap,J_eV=J,width_eV=width,T_K=T,angle_deg=angle,linear_real_m=linear.real,linear_imag_m=linear.imag,chi3_real=cubic.real,chi3_imag=cubic.imag,cross_real=crosschi.real,cross_imag=crosschi.imag,cross_ratio=abs(crosschi)/max(abs(cubic),1e-100),target_ratio=abs(cubic.real)/target,T_linear=trans,R_linear=refl,A_linear=absorption))
+          def json_scalar(value):
+              if isinstance(value,np.generic): return value.item()
+              raise TypeError(f'Unsupported JSON value: {type(value).__name__}')
+          assert json.loads(json.dumps(dict(n=np.int64(1),b=np.bool_(True),x=np.float64(.5)),default=json_scalar,allow_nan=False)) == dict(n=1,b=True,x=.5)
           best=max(rows,key=lambda r:r['target_ratio'])
           transparent=[r for r in rows if r['T_linear']>=.95 and r['A_linear']>=-1e-10]
-          print('GS_DYNAMIC',json.dumps(dict(wavelength_nm=lam,count=len(rows),best=best,transparent_count=len(transparent),best_transparent=max(transparent,key=lambda r:r['target_ratio']) if transparent else None,min_cross_ratio=min(r['cross_ratio'] for r in rows),joint_proxy_passes=sum(r['target_ratio']>=1 and r['cross_ratio']<=.2294157339 and r['T_linear']>=.95 and r['A_linear']>=-1e-10 for r in rows))))
-          json.dump(dict(rows=rows,limitations='RWA single-excitation thermal reset model; same-frequency phase-averaged probe, no full Maxwell feedback, no atomistic validation'),open('results/dynamic.json','w'),indent=2)
+          print('GS_DYNAMIC',json.dumps(dict(wavelength_nm=lam,count=len(rows),best=best,transparent_count=len(transparent),best_transparent=max(transparent,key=lambda r:r['target_ratio']) if transparent else None,min_cross_ratio=min(r['cross_ratio'] for r in rows),joint_proxy_passes=sum(r['target_ratio']>=1 and r['cross_ratio']<=.2294157339 and r['T_linear']>=.95 and r['A_linear']>=-1e-10 for r in rows)),default=json_scalar,allow_nan=False))
+          json.dump(dict(rows=rows,limitations='RWA single-excitation thermal reset model; same-frequency phase-averaged probe, no full Maxwell feedback, no atomistic validation'),open('results/dynamic.json','w'),indent=2,default=json_scalar,allow_nan=False)
           PY
       - uses: actions/upload-artifact@v4
         with:
