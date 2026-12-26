@@ -1,4 +1,4 @@
-name: V25.3 reciprocal modal interaction architecture
+name: V25.4 finite aperture resonant channel overlap
 on:
   workflow_dispatch:
   pull_request:
@@ -243,4 +243,61 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v253-modal
+          path: results/
+  channels:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/channels.log
+          import numpy as np,itertools,json
+          # Ideal Fourier-plane channelizer: orthonormal DFT of a sampled
+          # aperture. Local quartic energy in channel space produces a
+          # reciprocal overlap matrix from actual finite aperture weights.
+          # Unitary transform is an ideal optical network, not a fabricated film.
+          rows=[]
+          for wl,L,angle,window in itertools.product((450e-9,550e-9,650e-9),(1e-6,10e-6,100e-6,1e-3),(0,.01,.1,1,5,45),('uniform','hann')):
+              N=int(np.ceil(2*L/wl))+1
+              x=(np.arange(N)-(N-1)/2)*L/N
+              w=np.ones(N) if window=='uniform' else np.hanning(N)
+              # Apodization is a separate ideal mode envelope, not lossless
+              # transmission of a uniform incident beam.
+              p=w/np.linalg.norm(w)
+              s=p*np.exp(1j*2*np.pi/wl*np.sin(np.deg2rad(angle))*x)
+              P=abs(np.fft.fft(p,norm='ortho'))**2
+              S=abs(np.fft.fft(s,norm='ortho'))**2
+              assert abs(P.sum()-1)<1e-12 and abs(S.sum()-1)<1e-12
+              selfp=float(P@P); selfs=float(S@S); cross=float(P@S)
+              C=np.array([[selfp,cross],[cross,selfs]])
+              assert np.min(np.linalg.eigvalsh(C))>=-1e-12
+              eta=cross/selfp
+              # Optimistic diagonal intensity-only projection; coherent
+              # four-wave mixing terms are not included in this proxy.
+              T=1/(1+(eta/np.cos(np.deg2rad(angle)))**2)
+              # Actual channelized field response for ideal lossless
+              # independent nonlinear sheet channels, pump-only calibration.
+              # For each channel, x(1+x^2)=a*P; use monotone Newton.
+              a=2/selfp
+              z=np.cbrt(a*P)
+              for _ in range(40):
+                  z-=(z+z**3-a*P)/(1+3*z*z)
+              u=np.fft.fft(p,norm='ortho')/(1-1j*z)
+              r=u-np.fft.fft(p,norm='ortho')
+              assert abs(np.sum(abs(u)**2+abs(r)**2)-1)<1e-10
+              pump_R=float(np.sum(abs(r)**2))
+              specular_R=float(abs(np.vdot(np.fft.fft(p,norm='ortho'),r))**2)
+              rows.append(dict(wavelength_nm=wl*1e9,length_um=L*1e6,angle_deg=angle,window=window,samples=N,self_pump=selfp,self_probe=selfs,cross_self=eta,conditional_probe_T=T,pump_R=pump_R,specular_R=specular_R,proxy_pass=bool(angle>0 and T>=.95 and pump_R>=.5-1e-10),qualified=False))
+          passes=[r for r in rows if r['proxy_pass']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),passes_by_window={w:sum(r['window']==w for r in passes) for w in ('uniform','hann')},best=min(passes,key=lambda r:r['length_um'],default=None),qualified=0)
+          print('GS_V254',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Ideal unitary Fourier channelizer with prescribed local quartic nonlinearity. Overlap derived from finite sampled aperture, but probe transmission is diagonal proxy, not full differential scattering. Apodized input is a normalized mode envelope. No physical channelizer design, broadband dispersion, material strength, or thickness validation.'),open('results/channels.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v254-channels
           path: results/
