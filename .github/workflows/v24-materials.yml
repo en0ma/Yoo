@@ -1,4 +1,4 @@
-name: V32.6 microscopic correlation length consistency
+name: V32.7 direct exchange nonlocal quartic interaction audit
 on:
   workflow_dispatch:
   pull_request:
@@ -3629,4 +3629,46 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v326-microscopic-correlation
+          path: results/
+  quartic_direct_exchange:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/quartic.log
+          import numpy as np
+          import itertools,json
+          # H_int = 1/2 integral dr dr' V(r-r') n(r)n(r').
+          # Two distinct coherent plane waves: self coefficient V(0),
+          # cross coefficient V(0)+V(dq), including density grating.
+          # Gaussian positive Fourier kernel and compensated difference kernel.
+          rows=[]
+          for wl,L,sep,kind,comp in itertools.product((400.,550.,700.),np.geomspace(.1,1000,81),(0.,.1,.5,1.,2.,5.,10.,15.),('gaussian','difference'),(0.,.5,.9,.99,1.)):
+              dq=2*np.pi/(wl*.001)*np.sin(np.deg2rad(sep))
+              if kind=='gaussian':
+                  v0=1.; vq=np.exp(-.5*(L*dq)**2)
+              else:
+                  v0=1-comp
+                  vq=np.exp(-.5*(L*dq)**2)-comp*np.exp(-.5*(L*dq/10)**2)
+              cross=v0+vq
+              ratio=abs(cross/v0) if v0>1e-12 else None
+              # Negative Fourier components flag loss of positive-semidefinite
+              # density interaction, not proof of full Hamiltonian instability.
+              qs=np.linspace(0,20,401)
+              spectrum=np.exp(-.5*qs**2) if kind=='gaussian' else np.exp(-.5*qs**2)-comp*np.exp(-.5*(qs/10)**2)
+              psd=bool(np.min(spectrum)>=-1e-12)
+              rows.append(dict(wavelength_nm=wl,length_um=float(L),separation_deg=sep,kernel=kind,compensation=comp,self_coefficient=v0,cross_coefficient=float(cross),cross_self=None if ratio is None else float(ratio),positive_semidefinite=psd,distinct_modes=bool(sep>0),proxy=bool(sep>0 and ratio is not None and ratio<=.06246722569464212 and v0>=.1),psd_proxy=bool(sep>0 and ratio is not None and ratio<=.06246722569464212 and v0>=.1 and psd)))
+          passes=[r for r in rows if r['proxy']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),psd_proxy_passes=sum(r['psd_proxy'] for r in rows),gaussian_min_ratio=min(r['cross_self'] for r in rows if r['kernel']=='gaussian' and r['distinct_modes']),best_compensated=min(passes,key=lambda r:r['cross_self'],default=None),qualified=0)
+          print('GS_V327',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Scalar coherent plane wave density-density quartic Hamiltonian, distinct modes only. Gaussian and compensated kernels are phenomenological. Positive semidefinite interaction is sufficient for nonnegative quartic energy, not necessary for stability of a full Hamiltonian. No microscopic material parameters, optical scattering, absolute nonlinear strength or broadband joint qualification.'),open('results/quartic.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v327-quartic-direct-exchange
           path: results/
