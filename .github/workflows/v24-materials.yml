@@ -1,4 +1,4 @@
-name: V29.9 causal electric magnetic broadband inverse design
+name: V30.0 direct optical electric magnetic inverse design
 on:
   workflow_dispatch:
   pull_request:
@@ -2265,4 +2265,69 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v299-causal-em
+          path: results/
+  direct_em:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/direct-em.log
+          import numpy as np
+          from scipy.optimize import minimize
+          import itertools,json
+          energies=np.array([.1,.5,1.,1.5,3.5,4.,6.,10.,20.,50.])
+          n=len(energies)
+          def kernel(wl,width):
+              E=1239.841984/np.asarray(wl)[:,None]
+              return -1j*E/(energies[None,:]**2-E**2-1j*width*E)
+          q=np.sin(np.deg2rad(np.arange(0,76,15)))
+          a=np.sqrt(1-q*q); b=np.sqrt(2.25-q*q)
+          y=np.r_[a,1/a][:,None]; s=np.r_[b,2.25/b][:,None]
+          base=4*y*s/(y+s)**2
+          def scatter(z,m):
+              aa=y+z/2; bb=s+z/2; cc=1+m*y/2; dd=-1-m*s/2
+              f=y-z/2; g=-1+m*y/2; det=aa*dd-bb*cc
+              r=(f*dd-bb*g)/det; t=(aa*g-f*cc)/det
+              R=abs(r)**2; T=s/y*abs(t)**2
+              return T,R,1-T-R
+          def metrics(x,k):
+              zc,zh,mc,mh=(k@v for v in x.reshape(4,n))
+              tc,rc,ac=scatter(zc,mc); th,rh,ah=scatter(zh,mh)
+              return tc/base,rh,ac,ah
+          def constraints(x,k):
+              t,r,ac,ah=metrics(x,k)
+              return np.r_[(t-.95).ravel(),(r-.5).ravel(),(.02-ac).ravel(),(.02-ah).ravel()]
+          eq=np.zeros((2,4*n));eq[0,:n]=1;eq[0,n:2*n]=-1;eq[1,2*n:3*n]=1;eq[1,3*n:]=-1
+          rows=[]
+          for width,budget in itertools.product((.001,.01,.02),(10.,100.,1000.)):
+              k=kernel(np.arange(400.,701.,10.),width)
+              def loss(x):
+                  v=np.minimum(constraints(x,k),0)
+                  return float(np.mean(v*v)+1e-10*np.sum(x*x))
+              candidates=[]
+              for seed in range(3):
+                  rng=np.random.default_rng(seed)
+                  x=np.zeros((4,n))
+                  for i in (0,2):
+                      x[i,-1]=budget/4
+                      x[i+1]=rng.dirichlet(np.ones(n))*budget/4
+                  res=minimize(loss,x.ravel(),method='SLSQP',bounds=[(0,budget)]*(4*n),constraints=[{'type':'eq','fun':lambda x:eq@x},{'type':'ineq','fun':lambda x:budget-np.sum(x.reshape(4,n)[::2])}],options={'maxiter':180,'ftol':1e-12})
+                  v=res.x; t,r,ac,ah=metrics(v,kernel(np.arange(400.,700.0001,.2),width))
+                  T=float(t.min()); R=float(r.min()); A=float(max(ac.max(),ah.max()))
+                  conserved=bool(np.max(abs(eq@v))<1e-6 and v.reshape(4,n)[::2].sum()<=budget+1e-6 and min(v)>=-1e-8)
+                  violation=max(0,.95-T,.5-R,A-.02)
+                  candidates.append(dict(seed=seed,optimizer_success=bool(res.success),conserved=conserved,min_T=T,min_R=R,max_A=A,violation=violation,proxy=bool(conserved and violation<=1e-7),weights=v.tolist()))
+              rows.append(dict(width_eV=width,budget_cap=budget,best=min(candidates,key=lambda v:(not v['conserved'],v['violation'])),starts=candidates))
+          summary=dict(count=len(rows),starts=3*len(rows),proxy_passes=sum(r['best']['proxy'] for r in rows),best=min(rows,key=lambda r:(not r['best']['conserved'],r['best']['violation'])),qualified=0)
+          print('GS_V300',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,energies_eV=energies.tolist(),limitations='Nonconvex multistart penalty optimization; no global infeasibility certificate. Independent passive Lorentz channels, normalized budget not microscopic magnetic cost. Glass semi-infinite, sampled angles and wavelengths. Separate prescribed optical states, no intrinsic nonlinear mechanism or simultaneous source qualification.'),open('results/direct-em.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v300-direct-em
           path: results/
