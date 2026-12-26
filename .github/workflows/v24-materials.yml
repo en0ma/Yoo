@@ -1,4 +1,4 @@
-name: V24.4.2 constrained coupled electronic architecture
+name: V24.4.3 dynamic density matrix and mode coupling
 on:
   workflow_dispatch:
   pull_request:
@@ -41,14 +41,15 @@ jobs:
         with:
           name: nonlinear-targets
           path: results/
-  architecture:
+  dynamic:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        model: [hamiltonian, optical_modes, joint_screen]
+        wavelength: [450, 550, 650]
     env:
-      MODEL: ${{ matrix.model }}
+      WAVELENGTH: ${{ matrix.wavelength }}
+      OPENBLAS_NUM_THREADS: '1'
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -57,71 +58,65 @@ jobs:
       - run: |
           set -o pipefail
           mkdir -p results
-          python -u - <<'PY' | tee results/architecture.log
-          import os,json,itertools,numpy as np
-          from scipy.linalg import eigh
-          from scipy.special import logsumexp
-          model=os.environ['MODEL']
-          e=1.602176634e-19; eps=8.8541878128e-12
-          hbar=1.054571817e-34; me=9.1093837e-31; kb=8.617333262e-5
-          target=1.858840991021433e-8
+          python -u - <<'PY' | tee results/dynamic.log
+          import numpy as np, itertools,json,os
+          from scipy.linalg import eigh,solve
+          from scipy.special import softmax
+          e=1.602176634e-19; eps=8.8541878128e-12; c=299792458.
+          lam=float(os.environ['WAVELENGTH']); photon=1239.841984/lam
+          k=2*np.pi/(lam*1e-9); I=10/300
+          target=2/(k*.75*(I/(eps*c)))
           rows=[]
-          if model=='hamiltonian':
-              # Ground plus single-excitation tight-binding ring, not a full many-body model.
-              # Dipole operator connects ground to local excited states.
-              for N,gap,J,d,T in itertools.product((2,4,8,16),(0.5,1.5,3.),(-.2,0.,.2),(.5,1.,2.),(253.15,298.15,358.15)):
-                  H=np.zeros((N+1,N+1)); H[1:,1:]=np.eye(N)*gap
-                  for i in range(N):
-                      j=(i+1)%N
-                      H[i+1,j+1]=H[j+1,i+1]=J
-                  D=np.zeros_like(H); D[0,1:]=D[1:,0]=d
-                  E,U=eigh(H)
-                  if E[1]-E[0]<=0: continue
-                  moments=(U.T@D@U)[0,1:]
-                  osc=2*me*(E[1:]-E[0])*e*(moments*1e-10)**2/hbar**2
-                  # One active electron per site, directional TRK budget diagnostic.
-                  if osc.sum()>N*(1+1e-10): continue
-                  # Thermal dipole response, field in V/angstrom.
-                  def mu(F):
-                      en,V=eigh(H-F*D)
-                      w=np.exp(-en/(kb*T)-logsumexp(-en/(kb*T)))
-                      return float(w@np.diag(V.T@D@V))
-                  fits=[]
-                  for scale in (.0001,.0002):
-                      f=scale*np.array([.25,.5,.75,1.])
-                      y=np.array([(mu(x)-mu(-x))/2 for x in f])
-                      co=np.linalg.lstsq(np.column_stack((f/scale,(f/scale)**3)),y,rcond=None)[0]
-                      density=1e19/N
-                      fits.append(float(co[1]/scale**3*e*1e-10/1e30*density/eps))
-                  rows.append(dict(N=N,gap_eV=gap,J_eV=J,dipole_eA=d,T_K=T,oscillator_sum=float(osc.sum()),excitation_gap_eV=float(E[1]-E[0]),static_chi3=fits,ratio=abs(fits[1])/target,fit_relative_change=abs(fits[1]-fits[0])/max(abs(fits[1]),1e-100)))
-              print('GS_HAMILTONIAN',json.dumps(dict(accepted=len(rows),best=max(rows,key=lambda r:r['ratio']))))
-          else:
-              # Positive local quartic energy projected onto normalized plane-wave
-              # superpositions in a finite domain. Cross coupling is overlap-derived.
-              # This scalar model cannot distinguish identical modes.
-              for L,theta,lam in itertools.product((.1,1,10,100),(0,.1,1,5,15,45,75),(450,550,650)):
-                  x=np.linspace(-L/2,L/2,4096)*1e-6
-                  k=2*np.pi/(lam*1e-9)
-                  # Standing-wave mode profiles; normalize mean intensity.
-                  a=np.ones_like(x); b=np.cos(k*np.sin(np.deg2rad(theta))*x)
-                  b=b/np.sqrt(np.mean(b*b))
-                  cross=float(2*np.mean(a*a*b*b)/np.mean(a**4))
-                  # Separate optimistic nonlocal coherent projection diagnostic.
-                  projection=float(abs(np.mean(np.exp(1j*k*np.sin(np.deg2rad(theta))*x)))**2)
-                  Tlocal=1/(1+cross**2)
-                  Tprojected=1/(1+(2*projection)**2)
-                  rows.append(dict(domain_um=L,angle_deg=theta,wavelength_nm=lam,local_cross=cross,local_probe_T=Tlocal,coherent_projection=projection,hypothetical_projected_probe_T=Tprojected))
-              assert all(abs(r['local_cross']-2)<1e-10 for r in rows)
-              assert all(abs(r['hypothetical_projected_probe_T']-.2)<1e-10 for r in rows if r['angle_deg']==0)
-              if model=='optical_modes':
-                  print('GS_MODES',json.dumps(dict(count=len(rows),local_passes=sum(r['local_probe_T']>=.95 for r in rows),projection_only_passes=sum(r['hypothetical_projected_probe_T']>=.95 for r in rows),examples=[r for r in rows if r['wavelength_nm']==550 and r['domain_um'] in (1,10)])))
-              else:
-                  # No joint qualification without derived optical chi3, losses,
-                  # and a physical nonlocal kernel. Projection is not that kernel.
-                  print('GS_JOINT',json.dumps(dict(count=len(rows),qualified=0,status='not evaluable: dynamic susceptibility, passive nonlocal kernel, absorption and broadband scattering missing',same_mode_cases=sum(r['angle_deg']==0 for r in rows))))
-          json.dump(dict(model=model,rows=rows),open('results/architecture.json','w'),indent=2)
+          # Rotating-wave single-excitation ring with thermal reset Lindblad
+          # generator gamma*(rho_eq*trace(rho)-rho), positive and trace preserving.
+          # Energies and linewidths in eV; field peak in V/angstrom.
+          for N,gap,J,width,T,angle in itertools.product((2,4,8),(1.5,2.3,3.),(-.2,.2),(.01,.1),(253.15,358.15),(0,5,45)):
+              H=np.zeros((N+1,N+1)); H[1:,1:]=np.eye(N)*gap
+              for i in range(N):
+                  j=(i+1)%N; H[i+1,j+1]=H[j+1,i+1]=J
+              en,U=eigh(H); eq=(U*softmax(-en/(8.617333262e-5*T)))@U.T
+              n=N+1; eye=np.eye(n); ident=np.eye(n*n)
+              # In-plane positions at 0.5 nm pitch; optical phase from incidence.
+              x=np.arange(N)*.5e-9
+              a=np.ones(N,dtype=complex); b=np.exp(1j*k*x*np.sin(np.deg2rad(angle)))
+              A=np.zeros((n,n),complex); B=A.copy(); A[1:,0]=a; B[1:,0]=b
+              Hr=H.copy(); Hr[1:,1:]-=photon*np.eye(N)
+              L=-1j*(np.kron(eye,Hr)-np.kron(Hr.T,eye))-width*ident
+              # Perturbative steady-state recursion avoids subtraction of tiny fields.
+              def V(D):
+                  return .5j*(np.kron(eye,D)-np.kron(D.T,eye))
+              va=V(A+A.conj().T)
+              rho0=eq.reshape(-1,order='F').astype(complex)
+              from scipy.linalg import lu_factor,lu_solve
+              lu=lu_factor(L)
+              def step(v,r): return lu_solve(lu,-v@r)
+              r1=step(va,rho0); r2=step(va,r1); r3=step(va,r2)
+              def pol(D,r): return 2*np.trace(D.conj().T@r.reshape((n,n),order='F'))
+              # Phase-average weak probe derivative to isolate intensity cross term
+              # for independently phased same-frequency beams.
+              cross=0j
+              for phase in (0,np.pi/2,np.pi,3*np.pi/2):
+                  D=B*np.exp(1j*phase); vb=V(D+D.conj().T)
+                  rb=step(vb,rho0)
+                  mixed=step(vb,r2)+step(va,step(vb,r1))+step(va,step(va,rb))
+                  cross+=pol(D,mixed)/4
+              density=1e19/N; conv=e*1e-10*density/eps
+              linear=pol(A,r1)*conv/1e10
+              cubic=pol(A,r3)*conv/1e30*4/3
+              crosschi=cross*conv/1e30*4/3
+              # Sheet linear scattering only; no nonlinear qualification.
+              z=-1j*k*linear; t=2/(2+z); r=t-1
+              trans=abs(t)**2; refl=abs(r)**2; absorption=1-trans-refl
+              assert abs(np.trace(rho0.reshape((n,n),order='F'))-1)<1e-10
+              assert max(abs(np.trace(v.reshape((n,n),order='F'))) for v in (r1,r2,r3))<1e-7
+              if angle==0: assert abs(crosschi-2*cubic)<1e-8*max(abs(cubic),1e-100)
+              rows.append(dict(N=N,gap_eV=gap,J_eV=J,width_eV=width,T_K=T,angle_deg=angle,linear_real_m=linear.real,linear_imag_m=linear.imag,chi3_real=cubic.real,chi3_imag=cubic.imag,cross_real=crosschi.real,cross_imag=crosschi.imag,cross_ratio=abs(crosschi)/max(abs(cubic),1e-100),target_ratio=abs(cubic.real)/target,T_linear=trans,R_linear=refl,A_linear=absorption))
+          best=max(rows,key=lambda r:r['target_ratio'])
+          transparent=[r for r in rows if r['T_linear']>=.95 and r['A_linear']>=-1e-10]
+          print('GS_DYNAMIC',json.dumps(dict(wavelength_nm=lam,count=len(rows),best=best,transparent_count=len(transparent),best_transparent=max(transparent,key=lambda r:r['target_ratio']) if transparent else None,min_cross_ratio=min(r['cross_ratio'] for r in rows),joint_proxy_passes=sum(r['target_ratio']>=1 and r['cross_ratio']<=.2294157339 and r['T_linear']>=.95 and r['A_linear']>=-1e-10 for r in rows))))
+          json.dump(dict(rows=rows,limitations='RWA single-excitation thermal reset model; same-frequency phase-averaged probe, no full Maxwell feedback, no atomistic validation'),open('results/dynamic.json','w'),indent=2)
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: architecture-${{ matrix.model }}
+          name: dynamic-${{ matrix.wavelength }}
           path: results/
