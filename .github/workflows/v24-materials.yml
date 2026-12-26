@@ -1,4 +1,4 @@
-name: V29.1 causal oscillator budget linear programming audit
+name: V29.2 atomic packing and oscillator sum rule feasibility
 on:
   workflow_dispatch:
   pull_request:
@@ -1861,4 +1861,38 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v291-causal-budget
+          path: results/
+  atomic_budget:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/atomic-budget.log
+          import math,itertools,json
+          # V29.1 conservative LP reference and V28.9 local reference.
+          targets={'causal_lp':2.9717046825379383e21,'local_inverse':5.615275669869559e20}
+          rows=[]
+          for (model,F),a,z,u,L in itertools.product(targets.items(),(.2,.3,.5,1.),(1,4,8,16),(.01,.1,.5,1.),(10e-6,100e-6,1e-3)):
+              # Simple cubic equivalent density, not an actual crystal.
+              density=(a*1e-9)**-3
+              available=density*z*u
+              t=F/available
+              layers=math.ceil(t/(a*1e-9))
+              actual=layers*a*1e-9
+              area=math.pi*L*L
+              # Independent excitation can redistribute at most z*u
+              # assigned oscillator units per site, by assumption.
+              sites=F*area/(z*u)
+              rows.append(dict(model=model,target_m2=F,pitch_nm=a,electrons_per_site=z,available_fraction=u,domain_radius_m=L,site_density_m3=density,required_thickness_m=t,integer_layers=layers,packed_thickness_m=actual,thin_proxy=actual<=20e-9,independent_sites_required=sites,sites_per_100_excitations=sites/100,qualified=False))
+          summary=dict(count=len(rows),thin_proxy_count=sum(r['thin_proxy'] for r in rows),by_model={m:dict(count=sum(r['model']==m for r in rows),thin=sum(r['model']==m and r['thin_proxy'] for r in rows),best=min((r for r in rows if r['model']==m),key=lambda r:r['packed_thickness_m'])) for m in targets},qualified=0)
+          print('GS_V292',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Optimistic TRK electron budget in simple cubic equivalent packing, not actual crystal or element. Available fraction assumed, no band structure or transition matrix elements. 20 nm thin-sheet proxy, not Maxwell validation. Local inverse target is redistributed strength only, not total budget. Independent excitation assumption is not universal. No material qualification.'),open('results/atomic-budget.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v292-atomic-budget
           path: results/
