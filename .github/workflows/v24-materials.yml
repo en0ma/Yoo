@@ -1,4 +1,4 @@
-name: V32.5 broadband fixed kernel source overlap robustness
+name: V32.6 microscopic correlation length consistency
 on:
   workflow_dispatch:
   pull_request:
@@ -3591,4 +3591,42 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v325-broadband-overlap
+          path: results/
+  microscopic_mode_correlation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/correlation.log
+          import numpy as np
+          import itertools,json
+          hb=6.582119569e-16; kb=8.617333262e-5
+          target=5.623413251903491e-6
+          rows=[]
+          # Nearest-neighbor tight-binding band, maximum group velocity.
+          # Phenomenological linewidth = residual + acoustic linear-T term.
+          # Coherence length v*T2 is an optimistic ballistic upper estimate.
+          for a,J,g0,alpha in itertools.product((.2,.3,.5,1.),(.01,.1,.5,1.,2.),np.geomspace(1e-8,1e-2,25),np.geomspace(1e-10,1e-4,25)):
+              v=2*J*a*1e-9/hb
+              vals=[]
+              for T in (253.15,298.15,358.15):
+                  width=g0+alpha*T
+                  t2=2*hb/width
+                  ell=v*t2
+                  vals.append((width,t2,ell))
+              ell=min(x[2] for x in vals)
+              rows.append(dict(pitch_nm=a,hopping_eV=J,residual_width_eV=float(g0),thermal_width_eV_per_K=float(alpha),velocity_m_s=v,min_length_m=float(ell),max_width_eV=float(max(x[0] for x in vals)),required_width_eV=2*hb*v/target,thermal_energy_eV=kb*358.15,proxy=bool(ell>=target)))
+          passes=[r for r in rows if r['proxy']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),target_length_m=target,best_thermal_tolerance=max(passes,key=lambda r:r['thermal_width_eV_per_K'],default=None),best_atomic_pitch=min(passes,key=lambda r:(r['pitch_nm'],-r['max_width_eV']),default=None),qualified=0)
+          print('GS_V326',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Optimistic maximum tight-binding group velocity and phenomenological Lorentzian linewidth. Ballistic coherence length is not a derived nonlinear mode kernel. No microscopic electron phonon coupling, disorder, optical oscillator strength, absolute reflectance or simultaneous selectivity qualification.'),open('results/correlation.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v326-microscopic-correlation
           path: results/
