@@ -1,4 +1,4 @@
-name: V26.5 broadband channel power budget and packing
+name: V26.6 inverse broadband radiance and lifetime constraints
 on:
   workflow_dispatch:
   pull_request:
@@ -725,4 +725,51 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v265-broadband
+          path: results/
+  inverse_broadband:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/inverse.log
+          import math,itertools,json
+          c=299792458.; eps=8.8541878128e-12
+          wl=550e-9; omega=2*math.pi*c/wl; drive=35.93813663804626
+          span=math.log(650/450)
+          rows=[]
+          # Invert the optimistic independent-channel budget. Extended source
+          # couples at most approximately one spatial mode per lambda^2 of etendue.
+          # This is a scalar paraxial proxy, not a general optical bound.
+          for lux,chi,Vscale,theta,D,eta in itertools.product((10.,100.,1000.),(1e-22,1e-20,1e-18,1e-16),(.1,1.,10.),(.0001,.001,.01,.1),(10e-6,100e-6,1e-3),(.1,1.)):
+              area=math.pi*(D/2)**2
+              modes=max(1.,area*math.pi*theta**2/wl**2)
+              P=eta*lux/300*area/modes
+              V=Vscale*wl**3
+              # n >= span Q; chi >= eps V drive omega span/(3 P Q)
+              qmin=eps*V*drive*omega*span/(3*P*chi)
+              qmax_time=min(.01*omega/(2*50.36214128828104),.1*omega/(2*8.38841252958196))
+              qmax_pack=area*1e-3/(V*span)
+              q=max(10.,qmin)
+              # Account for integer spectral channel rounding.
+              for _ in range(5):
+                  n=math.ceil(span*q)
+                  required=eps*V*drive*omega*n/(3*P*q*q)
+                  if required<=chi*(1+1e-12): break
+                  q*=math.sqrt(required/chi)*(1+1e-10)
+              n=math.ceil(span*q)
+              required=eps*V*drive*omega*n/(3*P*q*q)
+              thickness=n*V/area
+              rows.append(dict(lux=lux,assumed_abs_bulk_chi3=chi,mode_volume_lambda3=Vscale,source_half_angle_rad=theta,aperture_um=D*1e6,coupling_efficiency=eta,spatial_modes_proxy=modes,available_single_spatial_mode_power_W=P,minimum_Q=q,dark_Q=q/.01,channels=n,required_chi3=required,max_Q_time=qmax_time,max_Q_packing=qmax_pack,active_thickness_um=thickness*1e6,activation_s=2*q*50.36214128828104/omega,proxy_pass=bool(required<=chi*(1+1e-8) and q<=qmax_time and thickness<=1e-3)))
+          passes=[r for r in rows if r['proxy_pass']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),passes10lux=sum(r['lux']==10 for r in passes),best10lux=min((r for r in rows if r['lux']==10 and r['assumed_abs_bulk_chi3']==1e-18),key=lambda r:r['minimum_Q']),lowest_Q_pass=min(passes,key=lambda r:r['minimum_Q'],default=None),qualified=0)
+          print('GS_V266',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Optimistic inverse spectral budget with scalar etendue mode-count proxy for uniform incoherent circular source. One spatial mode only; packing excludes other spatial modes and couplers. Assumed negative Kerr magnitude and Q not material-derived. Bare linewidth channel coverage, no broadband scattering or same-frequency angular discrimination. Not a universal bound.'),open('results/inverse.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v266-inverse
           path: results/
