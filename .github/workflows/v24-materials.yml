@@ -1,4 +1,4 @@
-name: V35.0 inverse reservoir interaction window
+name: V35.1 screened exciton microscopic interaction budget
 on:
   workflow_dispatch:
   pull_request:
@@ -4742,4 +4742,47 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v350-inverse-reservoir
+          path: results/
+  microscopic_exciton_budget:
+    runs-on: ubuntu-latest
+    needs: inverse_reservoir_interaction
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: v350-inverse-reservoir
+          path: prior
+      - run: |
+          set -o pipefail
+          pip install 'numpy<2'
+          mkdir -p results
+          python -u - <<'PY' | tee results/microscopic.log
+          import numpy as np,itertools,json
+          from pathlib import Path
+          prior=json.load(open(next(Path('prior').rglob('inverse.json'))))
+          candidates=[r for r in prior['rows'] if r['proxy'] and r['required_U']<=1]
+          rows=[]
+          # Ideal 2D hydrogenic exciton: a=a_B eps/(2 mu), binding=4 Ry mu/eps^2.
+          # Exchange interaction estimate U=C binding a^2; C scanned as model uncertainty.
+          for i,r in enumerate(candidates):
+              for fraction,eps,C in itertools.product((.05,.1,.25,.5),(1.,2.,4.,8.,16.),(1.,6.,12.)):
+                  mu=r['bare_mass']*fraction
+                  radius=.05291772109*eps/(2*mu)
+                  binding=4*13.605693*mu/eps**2
+                  U=C*binding*(radius*1e-3)**2
+                  thermal=binding/(8.617333262e-5*358.15)
+                  # Bare excitation energy from inverse model; binding must not exceed it.
+                  energy=1239.841984/550-r['offset_eV']+r['detuning_eV']
+                  valid=thermal>=1 and binding<energy
+                  rows.append(dict(candidate=i,reduced_mass=mu,dielectric=eps,exchange_factor=C,radius_nm=radius,binding_eV=binding,thermal_ratio=thermal,U=U,required_U=r['required_U'],maximum_U=r['maximum_U'],ratio=U/r['required_U'],valid=valid,proxy=valid and r['required_U']<=U<=r['maximum_U']))
+          valid=[r for r in rows if r['valid']]
+          summary=dict(candidates=len(candidates),count=len(rows),thermal_energy_valid=len(valid),proxy_passes=sum(r['proxy'] for r in rows),best=max(valid,key=lambda r:r['ratio'],default=None),minimum_required_U=min((r['required_U'] for r in candidates),default=None),qualified=0)
+          print('GS_V351',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Ideal 2D hydrogenic Wannier exciton and approximate exchange scaling, bare mass interpreted as total exciton mass, reduced mass fraction scanned. Thermal binding criterion necessary only. No ab initio composition, nonlocal kernel derivation, or optical reflection.'),open('results/microscopic.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v351-microscopic-exciton
           path: results/
