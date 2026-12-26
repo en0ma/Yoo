@@ -1,4 +1,4 @@
-name: V29.5 independent state tensor allocation and angular inverse design
+name: V29.6 oblique electric sheet conductivity bounds
 on:
   workflow_dispatch:
   pull_request:
@@ -2050,4 +2050,55 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v295-independent-tensor
+          path: results/
+  angular_bound:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/angular.log
+          import math,itertools,json
+          Z=376.730313668
+          rows=[]
+          for ns,angle,pol,T,R in itertools.product((1.,1.5),(0,15,30,45,60,75),('TE','TM'),(.95,.98,.99),(.25,.5,.75)):
+              q=math.sin(math.radians(angle)); k0=math.sqrt(1-q*q); ks=math.sqrt(ns*ns-q*q)
+              y0,ys=(k0,ks) if pol=='TE' else (1/k0,ns*ns/ks)
+              S=y0+ys; D=y0-ys
+              # Passive z=Z*sigma. Relative T=S^2/|S+z|^2.
+              # R>=R0 defines exterior of circle centered on real axis.
+              # Cold disk centered -S, radius S/sqrt(T), clipped Re(z)>=0.
+              # Hot exterior circle center h=(D+R*S)/(1-R).
+              h=(D+R*S)/(1-R)
+              radius=2*y0*math.sqrt(R)/(1-R)
+              # Maximum distance from hot center within cold passive cap.
+              # Squared distance on cold disk boundary is affine in Re(z).
+              xmax=S*(1/math.sqrt(T)-1)
+              x=0. if S+h>=0 else xmax
+              y=math.sqrt(max(0,S*S/T-(S+x)**2))
+              far=abs(complex(x-h,y))
+              lower=max(0,radius-far)/Z
+              # Pure imaginary witness, no absorption; not necessarily sharp
+              # for substrate mismatch. Common scalar sheet needs max over angles.
+              cold=S*math.sqrt(1/T-1)
+              hot=math.sqrt(max(0,(R*S*S-D*D)/(1-R)))
+              zc=1j*cold; zh=1j*max(cold,hot)
+              assert S*S/abs(S+zc)**2>=T-1e-12
+              assert abs((D-zh)/(S+zh))**2>=R-1e-12
+              rows.append(dict(substrate=ns,angle=angle,pol=pol,T=T,R=R,lower_delta_S=lower,lossless_cold_max_S=cold/Z,lossless_hot_min_S=hot/Z,lossless_witness_delta_S=abs(zh-zc)/Z))
+          groups=[]
+          for ns,T,R in itertools.product((1.,1.5),(.95,.98,.99),(.25,.5,.75)):
+              a=[r for r in rows if (r['substrate'],r['T'],r['R'])==(ns,T,R)]
+              cold=min(r['lossless_cold_max_S'] for r in a); hot=max(r['lossless_hot_min_S'] for r in a)
+              groups.append(dict(substrate=ns,T=T,R=R,common_lossless_cold_max_S=cold,common_lossless_hot_min_S=hot,common_lossless_delta_S=max(0,hot-cold),pointwise_lower_S=max(r['lower_delta_S'] for r in a)))
+          summary=dict(count=len(rows),reference=[g for g in groups if g['T']==.95 and g['R']==.5],qualified=0)
+          print('GS_V296',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,groups=groups,limitations='Scalar tangential electric sheet, lossless semi-infinite substrate, relative cold transmission and absolute hot reflection. Passive distance lower bound ignores absorption cap; lossless common witness is exact within purely imaginary scalar response at a single frequency. No causal broadband realization, normal polarization, magnetic response or simultaneous illumination.'),open('results/angular.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v296-angular-bound
           path: results/
