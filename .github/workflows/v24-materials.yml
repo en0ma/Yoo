@@ -1,4 +1,4 @@
-name: V26.3 coupled resonance transient and differential probe
+name: V26.4 dimensional coupled resonance material requirements
 on:
   workflow_dispatch:
   pull_request:
@@ -648,4 +648,39 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v263-transient
+          path: results/
+  dimensional:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/dimensional.log
+          import math,itertools,json
+          c=299792458.; eps=8.8541878128e-12
+          drive=35.93813663804626
+          rows=[]
+          # Energy-normalized TCMT: a_phys=sqrt(gamma/|g|)*a_norm,
+          # P_norm=|g| P_in/gamma^2. g=3 omega chi3/(4 eps V)
+          # under the same optimistic uniform vacuum-like convention as V26.0.
+          for wl,Q,Vscale,D,lux,eta in itertools.product((450e-9,550e-9,650e-9),(10.,100.,1e3,1e4,1e5,1e6,1e8),(.1,1.,10.),(1e-6,10e-6,100e-6,1e-3),(10.,100.,1000.),(.01,.1,1.)):
+              omega=2*math.pi*c/wl; gamma=omega/(2*Q)
+              V=Vscale*wl**3; P=eta*lux/300*math.pi*(D/2)**2
+              g=drive*gamma**2/P
+              chi=4*eps*V*g/(3*omega)
+              # Probe offset 10 gamma, exact conversion for positive frequency sideband.
+              probe_wl=2*math.pi*c/(omega+10*gamma)
+              on=50.36214128828104/gamma; off=8.38841252958196/gamma
+              rows.append(dict(wavelength_nm=wl*1e9,Q=Q,dark_Q=Q/.01,mode_volume_lambda3=Vscale,aperture_um=D*1e6,lux=lux,coupling_efficiency=eta,required_abs_bulk_chi3=chi,required_abs_g_rad_s_J=g,bright_linewidth_nm=wl*1e9/Q,dark_linewidth_nm=wl*1e9/Q*.01,probe_separation_nm=(wl-probe_wl)*1e9,on_s=on,off_s=off,kinetic_proxy=on<=.01 and off<=.1,chi3_proxy=chi<=1e-18))
+          passes=[r for r in rows if r['kinetic_proxy'] and r['chi3_proxy']]
+          summary=dict(count=len(rows),kinetic_passes=sum(r['kinetic_proxy'] for r in rows),chi3_proxy_passes=sum(r['chi3_proxy'] for r in rows),joint_proxy_passes=len(passes),best=min(rows,key=lambda r:r['required_abs_bulk_chi3']),best10lux=min((r for r in rows if r['lux']==10),key=lambda r:r['required_abs_bulk_chi3']),widest_joint=max(passes,key=lambda r:r['bright_linewidth_nm'],default=None),qualified=0)
+          print('GS_V264',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Dimensional mapping of one ideal V26.3 state. Required negative dark Kerr coefficient magnitude under optimistic uniform vacuum-like mode convention; 1e-18 bulk chi3 is an illustrative screening threshold, not a material bound. Coupling efficiency is assumed, not derived from radiance or geometry. Linewidth is cold bare-mode estimate, not nonlinear reflection bandwidth. No same-frequency angular selectivity, dispersion, material loss or synthesis validation.'),open('results/dimensional.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v264-dimensional
           path: results/
