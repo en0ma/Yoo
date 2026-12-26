@@ -1,4 +1,4 @@
-name: V27.0 broadband electronic population energy budget
+name: V27.1 causal population optical contrast and interaction budget
 on:
   workflow_dispatch:
   pull_request:
@@ -845,4 +845,48 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v270-population
+          path: results/
+  population_optics:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/population-optics.log
+          import math,itertools,json,cmath
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          N=1e18; bright=.8421072595355148; weak=.018289113662132005
+          rows=[]
+          # Equal oscillator strength in both electronic states, shifted transition.
+          # Passive Lorentz sheets, no negative absorption or oscillator creation.
+          def optical(wl,coverage,E0,E1,f,width):
+              w=2*math.pi*c/wl
+              def alpha(E):
+                  w0=E*e/hb; g=width*e/hb
+                  return e*e*f/(me*eps)/(w0*w0-w*w-1j*g*w)
+              sheet=N*((1-coverage)*alpha(E0)+coverage*alpha(E1))
+              t=2/(2-1j*w/c*sheet); r=t-1
+              T=abs(t)**2; R=abs(r)**2; A=1-T-R
+              assert A>=-1e-10
+              return T,R,A
+          for E0,E1,f,width in itertools.product((4.,6.,10.),(.1,1.,2.,3.,4.,6.),(1.,4.,16.),(.001,.01,.1,.5)):
+              spectra=[(optical(w*1e-9,weak,E0,E1,f,width),optical(w*1e-9,bright,E0,E1,f,width)) for w in range(450,651,2)]
+              T=min(a[0] for a,b in spectra); R=min(b[1] for a,b in spectra); A=max(max(a[2],b[2]) for a,b in spectra)
+              rows.append(dict(inactive_transition_eV=E0,active_transition_eV=E1,oscillator_strength=f,width_eV=width,min_weak_T=T,min_bright_R=R,max_absorption=A,proxy_pass=T>=.95 and R>=.5 and A<=.02))
+          # Diffusive or ballistic influence over a circular million-site domain.
+          # These are necessary kinematic scales only, not a derived interaction.
+          radius=math.sqrt(1e6/(math.pi*N))
+          propagation=[dict(available_time_s=t,domain_radius_m=radius,min_ballistic_speed_m_s=radius/t,min_diffusivity_m2_s=radius**2/(4*t)) for t in (1e-6,1e-4,.001,.0023025808427919107)]
+          passes=[r for r in rows if r['proxy_pass']]
+          transparent=[r for r in rows if r['min_weak_T']>=.95 and r['max_absorption']<=.02]
+          summary=dict(count=len(rows),transparent_low_loss=len(transparent),proxy_passes=len(passes),best_transparent=max(transparent,key=lambda r:r['min_bright_R'],default=None),propagation=propagation,qualified=0)
+          print('GS_V271',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Phenomenological equal-strength Lorentz oscillator shift between two electronic states. Oscillator strengths assumed, not derived from electron count or Hamiltonian. Uses V27.0 coverage without self-consistent absorption or kinetics; cannot establish source discrimination. Propagation estimates are kinematic only, not evidence of collective interaction.'),open('results/population-optics.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v271-population-optics
           path: results/
