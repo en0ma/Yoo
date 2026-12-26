@@ -1,4 +1,4 @@
-name: V30.1 dimensional electric magnetic transition budgets
+name: V30.2 collective orbital current feasibility
 on:
   workflow_dispatch:
   pull_request:
@@ -2369,4 +2369,51 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v301-microscopic-em
+          path: results/
+  collective_orbital:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/collective-orbital.log
+          import math,itertools,json
+          e=1.602176634e-19; hb=1.054571817e-34; me=9.1093837e-31; c=299792458.; mub=e*hb/(2*me)
+          target=9.208284341024863e-19
+          electric=3.597061731696877e21
+          rows=[]
+          for pitch,layers,radius,velocity,participation in itertools.product((.2,.3,.5),(4,16,64),(1.,2.,5.,10.,20.,40.),(1e4,1e5,1e6),(.01,.1,1.)):
+              a=pitch*1e-9; r=radius*1e-9
+              # Nonoverlapping circular domains; optimistic full volume electron inventory.
+              domains=1/(math.pi*r*r)
+              sites=math.pi*r*r/a**2*layers
+              electrons=sites*participation
+              # All participating electrons coherently contribute their maximal orbital moment.
+              moment=electrons*e*velocity*r/2
+              strength=domains*moment**2
+              # Independent incoherent electron benchmark.
+              incoherent=domains*electrons*(e*velocity*r/2)**2
+              # Required coherence fraction of maximal moment amplitude.
+              fraction=math.sqrt(target/strength)
+              # Phase traversal diagnostic, not a coherence lifetime prediction.
+              traversal=2*math.pi*r/velocity
+              # 1 meV optical linewidth gives T2=2 hbar/Gamma.
+              t2=2*hb/(.001*e)
+              thin=pitch*layers<=20
+              subwave=2*radius<=400/10
+              packing=domains*sites*16>=electric
+              proxy=thin and subwave and packing and fraction<=1 and traversal<=t2
+              rows.append(dict(pitch_nm=pitch,layers=layers,radius_nm=radius,velocity_m_s=velocity,participation=participation,domains_m2=domains,electrons_per_domain=electrons,moment_mub=moment/mub,coherent_strength_ratio=strength/target,incoherent_strength_ratio=incoherent/target,required_coherent_amplitude_fraction=fraction,traversal_s=traversal,T2_s=t2,thin=thin,subwave=subwave,packing=packing,proxy=proxy))
+          eligible=[r for r in rows if r['thin'] and r['subwave'] and r['packing']]
+          passes=[r for r in eligible if r['proxy']]
+          summary=dict(count=len(rows),eligible=len(eligible),proxy_passes=len(passes),best=max(eligible,key=lambda r:r['coherent_strength_ratio']),best_incoherent=max(eligible,key=lambda r:r['incoherent_strength_ratio']),qualified=0)
+          print('GS_V302',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Optimistic classical orbital moment amplitude inventory, not a quantum transition matrix element or magnetic oscillator sum rule. Full disk electron inventory assumed able to circulate at radius; independent domains tile with unit area fraction. Traversal and linewidth comparison is diagnostic only. No frequency-resolved magnetic response, nonlinear redistribution, or simultaneous source selectivity.'),open('results/collective-orbital.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v302-collective-orbital
           path: results/
