@@ -1,0 +1,67 @@
+name: Cooperative nonlinear FEM
+on:
+  workflow_dispatch:
+jobs:
+  phase-field:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash -el {0}
+    env:
+      UCX_TLS: tcp,sm,self
+      UCX_NET_DEVICES: all
+      OMP_NUM_THREADS: 2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: continuum
+          python-version: '3.11'
+      - run: conda install -y -c conda-forge fenics-dolfinx
+      - name: Cooperative reaction diffusion with implicit diffusion
+        run: |
+          mkdir -p results
+          python -u - <<'PY'
+          import csv
+          import numpy as np
+          from mpi4py import MPI
+          from dolfinx import mesh,fem,default_scalar_type
+          from dolfinx.fem.petsc import LinearProblem
+          import ufl
+          with open("results/cooperative.csv","w") as f:
+              w=csv.writer(f);w.writerow(["elements","dt_ms","seed_um","mean_on","mean_off"])
+              for n,dt in [(160,.02),(320,.01),(640,.005)]:
+                  for seed in (.5,1.):
+                      domain=mesh.create_interval(MPI.COMM_WORLD,n,[0.,8.])
+                      V=fem.functionspace(domain,("Lagrange",1))
+                      old=fem.Function(V)
+                      old.interpolate(lambda x: (abs(x[0]-4)<=seed/2).astype(float))
+                      a=fem.Constant(domain,default_scalar_type(.1))
+                      u,v=ufl.TrialFunction(V),ufl.TestFunction(V)
+                      facets=mesh.locate_entities_boundary(domain,0,lambda x: np.isclose(x[0],0)|np.isclose(x[0],8))
+                      bc=fem.dirichletbc(default_scalar_type(0),fem.locate_dofs_topological(V,0,facets),V)
+                      lhs=(u*v+dt*.1*ufl.inner(ufl.grad(u),ufl.grad(v)))*ufl.dx
+                      rhs=(old+dt*10*old*(1-old)*(old-a))*v*ufl.dx
+                      problem=LinearProblem(lhs,rhs,bcs=[bc],petsc_options_prefix="gs_phase_",petsc_options={"ksp_type":"preonly","pc_type":"lu"})
+                      def mean():
+                          return domain.comm.allreduce(fem.assemble_scalar(fem.form(old*ufl.dx)),op=MPI.SUM)/8
+                      for duration,threshold in [(10,.1),(100,.9)]:
+                          a.value=default_scalar_type(threshold)
+                          for _ in range(round(duration/dt)):
+                              sol=problem.solve()
+                              old.x.array[:]=sol.x.array
+                              old.x.scatter_forward()
+                          assert np.isfinite(old.x.array).all()
+                          assert old.x.array.min()>-0.01 and old.x.array.max()<1.01
+                          if threshold==.1: on=mean()
+                      off=mean()
+                      w.writerow([n,dt,seed,on,off]);f.flush()
+                      print("GS_PHASE",n,dt,seed,on,off,flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cooperative-fem-results
+          path: results/

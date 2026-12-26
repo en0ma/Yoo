@@ -1,0 +1,2900 @@
+name: V31.0 continuous spectral response and optical drive diagnostic
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/v24-materials.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  targets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/targets.log
+          import math,json
+          c=299792458.; eps=8.8541878128e-12
+          rows=[]
+          # Lossless electric sheet: R=q^2/(4+q^2), q=k*chi_s.
+          # E_local^2=(1-R)*2I/(eps*c); fundamental cubic factor 3/4.
+          for lux in (10,100,1000,10000):
+              I=lux/300.
+              for wavelength in (450,550,650):
+                  k=2*math.pi/(wavelength*1e-9)
+                  for R in (.1,.25,.5):
+                      chi=2*math.sqrt(R/(1-R))/k
+                      local2=(1-R)*2*I/(eps*c)
+                      chi3=chi/(.75*local2)
+                      q=k*.75*chi3*local2
+                      assert abs(q*q/(4+q*q)-R)<1e-12
+                      rows.append(dict(lux=lux,irradiance_W_m2=I,wavelength_nm=wavelength,R=R,required_sheet_chi3_m3_V2=chi3))
+          print('GS_TARGETS',json.dumps(rows))
+          json.dump(rows,open('results/targets.json','w'),indent=2)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nonlinear-targets
+          path: results/
+  feasibility:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/feasibility.log
+          import numpy as np, itertools, json
+          from scipy.optimize import brentq
+          # Lossless instantaneous scalar Kerr sheet benchmark:
+          # x = a/(1+x*x), R=x*x/(1+x*x), a proportional to incident intensity.
+          # Probe transmission is a conditional scalar cross-phase diagnostic,
+          # not a full coherent pump-probe scattering calculation.
+          rows=[]
+          for R,ratio,cross in itertools.product((.1,.25,.5),(.001,.01,.1),(0.,.1,.2294157339,.5,1.,2.)):
+              x=np.sqrt(R/(1-R)); a=x*(1+x*x)
+              y=brentq(lambda y:y*(1+y*y)-a*ratio,0,a)
+              weak_alone=1/(1+y*y)
+              probe=1/(1+(cross*x)**2)
+              assert abs(1/(1+x*x)+R-1)<1e-12
+              rows.append(dict(pump_R=R,weak_intensity_ratio=ratio,cross_self=cross,weak_alone_T=weak_alone,conditional_probe_T=probe,proxy_pass=bool(probe>=.95 and weak_alone>=.95 and R>=.5)))
+          # Same-mode indistinguishability: a deterministic response sees the
+          # total complex amplitude, not its arbitrary decomposition.
+          same=[]
+          for phase,ratio in itertools.product(np.linspace(0,2*np.pi,17),(.001,.01,.1,1.)):
+              total=1+np.sqrt(ratio)*np.exp(1j*phase)
+              intensity=abs(total)**2
+              x=brentq(lambda x:x*(1+x*x)-2*intensity,0,max(1,2*intensity))
+              t=1/(1-1j*x); r=t-1
+              assert abs(abs(t)**2+abs(r)**2-1)<1e-12
+              same.append(dict(phase=float(phase),ratio=ratio,total_intensity=float(intensity),T=float(abs(t)**2),R=float(abs(r)**2)))
+          # Ideal finite aperture mode overlap, uniform plane-wave illumination.
+          # This is a distinguishability diagnostic, not a material response.
+          modes=[]
+          for wl,L,angle in itertools.product((450e-9,550e-9,650e-9),(1e-6,10e-6,100e-6,1e-3),(0,.01,.1,1,5,45)):
+              overlap=float(np.sinc(L*np.sin(np.deg2rad(angle))/wl)**2)
+              modes.append(dict(wavelength_nm=wl*1e9,aperture_um=L*1e6,angle_deg=angle,overlap=overlap,ideal_orthogonal_fraction=1-overlap))
+          # Linear Fresnel benchmark for lossless dielectric interface.
+          for n in (1.,1.5,2.,3.):
+              R=((1-n)/(1+n))**2; T=4*n/(1+n)**2
+              assert abs(R+T-1)<1e-12
+          report=dict(kerr_cases=len(rows),conditional_proxy_passes=sum(r['proxy_pass'] for r in rows),local_cross2_passes=sum(r['proxy_pass'] for r in rows if r['cross_self']==2),same_mode_cases=len(same),mode_cases=len(modes),qualified=0)
+          print('GS_V25',json.dumps(report,allow_nan=False))
+          json.dump(dict(summary=report,kerr=rows,same_mode=same,modes=modes,limitations='Scalar lossless sheet and aperture overlap diagnostics only. Same-mode source labels are not observables; distinct modes may be discriminated. No universal nonlinear material bound, no actual architecture or full pump-probe solution.'),open('results/feasibility.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v25-feasibility
+          path: results/
+  nonlinear:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/nonlinear.log
+          import numpy as np,itertools,json
+          from scipy.optimize import root
+          rows=[]
+          # TE scalar monochromatic Kerr sheet, Fourier harmonics of two
+          # incident transverse wavevectors. Fundamental-frequency approximation.
+          # Outgoing wave admittance Y=kz/k, including evanescent harmonics.
+          for angle,ratio,a,M in itertools.product((.1,1,5,15,45),(.001,.01,.1),(.2,1.,2.),(5,10)):
+              n=np.arange(-M,M+1); q=n*np.sin(np.deg2rad(angle))
+              Y=np.sqrt(1-q*q+0j)
+              inc=np.zeros(len(n),complex); inc[M]=1; inc[M+1]=np.sqrt(ratio)
+              # Oversampled collocation avoids cubic aliasing.
+              theta=2*np.pi*np.arange(8*M+8)/(8*M+8)
+              F=np.exp(1j*theta[:,None]*n)
+              def pol(u):
+                  field=F@u
+                  return F.conj().T@(abs(field)**2*field)/len(theta)
+              def residual(v,b):
+                  u=v[:len(n)]+1j*v[len(n):]
+                  z=Y*(u-inc)-1j*b*pol(u)
+                  return np.r_[z.real,z.imag]
+              v=np.r_[inc.real,inc.imag]
+              for b in np.linspace(0,a,21)[1:]:
+                  sol=root(residual,v,args=(b,),tol=1e-10)
+                  v=sol.x
+              err=float(np.max(abs(residual(v,a))))
+              u=v[:len(n)]+1j*v[len(n):]; r=u-inc
+              power=Y.real
+              pin=float(np.sum(power*abs(inc)**2))
+              pout=float(np.sum(power*(abs(u)**2+abs(r)**2)))
+              balance=abs(pout-pin)/pin
+              pump_R=float(abs(r[M])**2)
+              weak_T=float(abs(u[M+1])**2/ratio)
+              extra=float(np.sum(power[(n!=0)&(n!=1)]*(abs(u[(n!=0)&(n!=1)])**2+abs(r[(n!=0)&(n!=1)])**2))/pin)
+              valid=err<1e-8 and balance<1e-7
+              rows.append(dict(angle_deg=angle,ratio=ratio,normalized_Kerr=a,harmonics=M,residual=err,power_error=balance,pump_mode_R=pump_R,weak_mode_T=weak_T,extra_mode_power=extra,valid=bool(valid),proxy_pass=bool(valid and pump_R>=.5 and .95<=weak_T<=1.05 and extra<=.01)))
+          pairs=list(zip(rows[::2],rows[1::2]))
+          converged=[(a,b) for a,b in pairs if a['valid'] and b['valid'] and max(abs(a[k]-b[k]) for k in ('pump_mode_R','weak_mode_T','extra_mode_power'))<.01]
+          summary=dict(count=len(rows),valid=sum(r['valid'] for r in rows),converged_pairs=len(converged),converged_proxy_passes=sum(a['proxy_pass'] and b['proxy_pass'] for a,b in converged),qualified=0)
+          print('GS_V251',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Scalar TE monochromatic coherent Kerr sheet; normalized nonlinearity not material-realistic; weak output mode can contain redistributed pump energy, not tagged weak photons. No temporal harmonics, incoherence, vector polarization, material or stability validation.'),open('results/nonlinear.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v251-nonlinear
+          path: results/
+  differential:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/differential.log
+          import numpy as np,itertools,json
+          from scipy.optimize import brentq
+          # Translation invariant real symmetric Gaussian intensity kernel.
+          # P(x)=E(x) convolution(K,|E|^2). Conservative at fundamental frequency.
+          # Exact linearization about uniform pump, including conjugate idler.
+          rows=[]
+          for wl,angle,L,a in itertools.product((450e-9,550e-9,650e-9),(.01,.1,1,5,45),(0,1e-6,10e-6,100e-6,1e-3),(.2,1.,2.,4.)):
+              x=brentq(lambda x:x*(1+x*x)-a,0,a)
+              u=1/(1-1j*x); pump_R=abs(u-1)**2
+              q=2*np.pi/wl*np.sin(np.deg2rad(angle))
+              K=np.exp(-.5*(q*L)**2)
+              Y=np.cos(np.deg2rad(angle))
+              A=a*abs(u)**2*(1+K); B=a*u*u*K
+              mat=np.array([[Y-1j*A,-1j*B],[1j*B.conjugate(),Y+1j*A]],complex)
+              s,idler_conj=np.linalg.solve(mat,np.array([Y,0],complex))
+              idler=idler_conj.conjugate()
+              T=abs(s)**2; R=abs(s-1)**2; idler_power=2*abs(idler)**2
+              # Differential signal-idler flux relation (pump supplies energy).
+              balance=abs(T+R-idler_power-1)
+              assert balance<1e-10
+              rows.append(dict(wavelength_nm=wl*1e9,angle_deg=angle,nonlocal_length_um=L*1e6,normalized_Kerr=a,kernel=K,pump_R=pump_R,probe_T=T,probe_R=R,idler_power=idler_power,flux_error=balance,proxy_pass=bool(pump_R>=.5 and .95<=T<=1.05 and idler_power<=.01)))
+          def scalar(v):
+              if isinstance(v,np.generic): return v.item()
+              raise TypeError(type(v).__name__)
+          strong=[r for r in rows if r['pump_R']>=.5]
+          summary=dict(count=len(rows),strong_count=len(strong),proxy_passes=sum(r['proxy_pass'] for r in rows),best_strong=max(strong,key=lambda r:r['probe_T']),best_low_idler=max((r for r in strong if r['idler_power']<=.01),key=lambda r:r['probe_T'],default=None),qualified=0)
+          print('GS_V252',json.dumps(summary,default=scalar,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Scalar monochromatic differential probe about uniform pump; Gaussian nonlocal kernel assumed, not derived. Uniform pump index shift persists even when grating coupling vanishes. Normalized nonlinearity not material-realistic; no stability or temporal response.'),open('results/differential.json','w'),default=scalar,allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v252-differential
+          path: results/
+  modal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/modal.log
+          import numpy as np,itertools,json
+          from scipy.optimize import brentq
+          # Ideal reciprocal mode-resolved quartic energy:
+          # H = a/2 sum_ij Cij |u_i|^2 |u_j|^2.
+          # C is a positive semidefinite Gram matrix of angular channel weights.
+          # This is an abstract angularly nonlocal Hamiltonian, not a material.
+          rows=[]
+          for wl,L,angle,a in itertools.product((450e-9,550e-9,650e-9),(1e-6,10e-6,100e-6,1e-3),(0,.01,.1,1,5,45),(1.,2.,4.)):
+              # Gaussian angular channel overlap; normalized diagonal unity.
+              q=2*np.pi/wl*np.sin(np.deg2rad(angle))
+              overlap=float(np.exp(-.5*(q*L)**2))
+              C=np.array([[1.,overlap],[overlap,1.]])
+              assert np.min(np.linalg.eigvalsh(C))>=-1e-12
+              x=brentq(lambda x:x*(1+x*x)-a,0,a)
+              pump_R=x*x/(1+x*x)
+              Y=np.cos(np.deg2rad(angle))
+              probe_T=1/(1+(overlap*x/Y)**2)
+              # Finite weak field, solve coupled intensities by scalar reduction.
+              for ratio in (.001,.01,.1):
+                  def weak(p):
+                      return brentq(lambda w:w*(1+(a*(w+overlap*p)/Y)**2)-ratio,0,ratio)
+                  p=brentq(lambda p:p*(1+(a*(p+overlap*weak(p)))**2)-1,0,1)
+                  w=weak(p)
+                  xp=a*(p+overlap*w); xw=a*(w+overlap*p)/Y
+                  rp=p*xp*xp; rw=w*xw*xw
+                  err=abs(p+rp+Y*(w+rw)-1-Y*ratio)
+                  assert err<1e-8
+                  # Identical modes cannot be treated as independent channels.
+                  distinct=angle>0
+                  rows.append(dict(wavelength_nm=wl*1e9,length_um=L*1e6,angle_deg=angle,a=a,ratio=ratio,cross_self=overlap,pump_R=float(rp),probe_T=float(probe_T),finite_weak_T=float(w/ratio),flux_error=float(err),distinct=distinct,proxy_pass=bool(distinct and rp>=.5 and probe_T>=.95 and w/ratio>=.95)))
+          passes=[r for r in rows if r['proxy_pass']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),passes_by_angle={str(a):sum(r['angle_deg']==a for r in passes) for a in (0,.01,.1,1,5,45)},best=min(passes,key=lambda r:r['length_um'],default=None),qualified=0)
+          print('GS_V253',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Abstract reciprocal positive semidefinite modal quartic Hamiltonian. Gaussian angular coupling imposed, not derived from Maxwell or atomic structure. Distinct plane waves assumed; finite aperture overlap is heuristic. No material strength, causal temporal response, disorder or stability validation.'),open('results/modal.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v253-modal
+          path: results/
+  channels:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/channels.log
+          import numpy as np,itertools,json
+          # Ideal Fourier-plane channelizer: orthonormal DFT of a sampled
+          # aperture. Local quartic energy in channel space produces a
+          # reciprocal overlap matrix from actual finite aperture weights.
+          # Unitary transform is an ideal optical network, not a fabricated film.
+          rows=[]
+          for wl,L,angle,window in itertools.product((450e-9,550e-9,650e-9),(1e-6,10e-6,100e-6,1e-3),(0,.01,.1,1,5,45),('uniform','hann')):
+              N=int(np.ceil(2*L/wl))+1
+              x=(np.arange(N)-(N-1)/2)*L/N
+              w=np.ones(N) if window=='uniform' else np.hanning(N)
+              # Apodization is a separate ideal mode envelope, not lossless
+              # transmission of a uniform incident beam.
+              p=w/np.linalg.norm(w)
+              s=p*np.exp(1j*2*np.pi/wl*np.sin(np.deg2rad(angle))*x)
+              P=abs(np.fft.fft(p,norm='ortho'))**2
+              S=abs(np.fft.fft(s,norm='ortho'))**2
+              assert abs(P.sum()-1)<1e-12 and abs(S.sum()-1)<1e-12
+              selfp=float(P@P); selfs=float(S@S); cross=float(P@S)
+              C=np.array([[selfp,cross],[cross,selfs]])
+              assert np.min(np.linalg.eigvalsh(C))>=-1e-12
+              eta=cross/selfp
+              # Optimistic diagonal intensity-only projection; coherent
+              # four-wave mixing terms are not included in this proxy.
+              T=1/(1+(eta/np.cos(np.deg2rad(angle)))**2)
+              # Actual channelized field response for ideal lossless
+              # independent nonlinear sheet channels, pump-only calibration.
+              # For each channel, x(1+x^2)=a*P; use monotone Newton.
+              a=2/selfp
+              z=np.cbrt(a*P)
+              for _ in range(40):
+                  z-=(z+z**3-a*P)/(1+3*z*z)
+              u=np.fft.fft(p,norm='ortho')/(1-1j*z)
+              r=u-np.fft.fft(p,norm='ortho')
+              assert abs(np.sum(abs(u)**2+abs(r)**2)-1)<1e-10
+              pump_R=float(np.sum(abs(r)**2))
+              specular_R=float(abs(np.vdot(np.fft.fft(p,norm='ortho'),r))**2)
+              rows.append(dict(wavelength_nm=wl*1e9,length_um=L*1e6,angle_deg=angle,window=window,samples=N,self_pump=selfp,self_probe=selfs,cross_self=eta,conditional_probe_T=T,pump_R=pump_R,specular_R=specular_R,proxy_pass=bool(angle>0 and T>=.95 and pump_R>=.5-1e-10),qualified=False))
+          passes=[r for r in rows if r['proxy_pass']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),passes_by_window={w:sum(r['window']==w for r in passes) for w in ('uniform','hann')},best=min(passes,key=lambda r:r['length_um'],default=None),qualified=0)
+          print('GS_V254',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Ideal unitary Fourier channelizer with prescribed local quartic nonlinearity. Overlap derived from finite sampled aperture, but probe transmission is diagonal proxy, not full differential scattering. Apodized input is a normalized mode envelope. No physical channelizer design, broadband dispersion, material strength, or thickness validation.'),open('results/channels.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v254-channels
+          path: results/
+  coherent:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/coherent.log
+          import numpy as np,itertools,json
+          rows=[]
+          # Ideal unitary power-normalized Fourier network with independent
+          # conservative Kerr sheets. All channel mixing retained on recombination.
+          def scatter(v,a):
+              b=a*abs(v)**2
+              z=np.cbrt(b)
+              for _ in range(40):
+                  z-=(z+z**3-b)/(1+3*z*z)
+              t=v/(1-1j*z); r=t-v
+              assert abs(np.sum(abs(t)**2+abs(r)**2)-np.sum(abs(v)**2))<1e-10
+              return t,r
+          for wl,L,angle,ratio in itertools.product((450e-9,550e-9,650e-9),(1e-6,10e-6,100e-6,1e-3),(.01,.1,1,5,45),(.001,.01,.1)):
+              N=int(np.ceil(2*L/wl))+1
+              x=(np.arange(N)-(N-1)/2)*L/N
+              p=np.ones(N,complex)/np.sqrt(N)
+              s=p*np.exp(1j*2*np.pi/wl*np.sin(np.deg2rad(angle))*x)
+              overlap=abs(np.vdot(p,s))**2
+              P=np.fft.fft(p,norm='ortho'); S=np.fft.fft(s,norm='ortho')
+              a=2.
+              t0,r0=scatter(P,a)
+              # Exact real-linear derivative of the channel scattering map.
+              z=np.ones(N)*0.; z[0]=1.
+              dz=a/(1+3*z*z)
+              A=1/(1-1j*z)+1j*P*P.conj()*dz/(1-1j*z)**2
+              B=1j*P*P*dz/(1-1j*z)**2
+              direct=A*S; conjugate=B*S.conj()
+              gain=abs(np.vdot(S,direct))**2
+              distortion=float(np.sum(abs(direct-S*np.vdot(S,direct))**2)+np.sum(abs(conjugate)**2))
+              # Phase-resolved finite signal difference, subtract pump-only output.
+              gains=[]; errors=[]
+              for phase in np.arange(8)*np.pi/4:
+                  delta=np.sqrt(ratio)*np.exp(1j*phase)*S
+                  t,r=scatter(P+delta,a)
+                  d=t-t0
+                  coeff=np.vdot(delta,d)/ratio
+                  gains.append(float(abs(coeff)**2))
+                  errors.append(float(np.sum(abs(d-delta*coeff)**2)/ratio))
+              pump_R=float(np.sum(abs(r0)**2))
+              rows.append(dict(wavelength_nm=wl*1e9,length_um=L*1e6,angle_deg=angle,ratio=ratio,input_overlap=float(overlap),pump_R=pump_R,differential_gain=float(gain),differential_distortion=distortion,min_finite_gain=min(gains),max_finite_gain=max(gains),max_finite_distortion=max(errors),proxy_pass=bool(overlap<=.01 and pump_R>=.5-1e-10 and .95<=gain<=1.05 and distortion<=.01 and min(gains)>=.95 and max(gains)<=1.05 and max(errors)<=.01)))
+          passes=[r for r in rows if r['proxy_pass']]
+          summary=dict(count=len(rows),phase_cases=8*len(rows),proxy_passes=len(passes),passes_by_angle={str(a):sum(r['angle_deg']==a for r in passes) for a in (.01,.1,1,5,45)},best=min(passes,key=lambda r:r['length_um'],default=None),qualified=0)
+          print('GS_V255',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Ideal unitary power-normalized Fourier network, independent prescribed Kerr channels. Exact channel derivative and finite phase sampling, not full vector Maxwell or physical aperture propagation. Pump-only subtraction measures signal perturbation, not tagged photons. No material strength, loss, dispersion, or manufacturability validation.'),open('results/coherent.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v255-coherent
+          path: results/
+  physical:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/physical.log
+          import math,itertools,json
+          c=299792458.; eps=8.8541878128e-12
+          rows=[]
+          # Optimistic circular aperture and diffraction-limited Airy spot.
+          # Extended incoherent source broadens the spot; area model is a
+          # heuristic, not a rigorous radiance bound or high-NA lens design.
+          for wl,D,F,theta,lux,d in itertools.product((450e-9,550e-9,650e-9),(1e-6,10e-6,100e-6,1e-3),(.5,1.,2.,5.),(.0001,.001,.01,.1),(10.,100.,1000.),(1e-9,1e-7,1e-6)):
+              f=F*D
+              na=math.sin(math.atan(D/(2*f)))
+              airy=.61*wl/na
+              spot2=airy**2+(f*math.tan(theta))**2
+              concentration=(D/2)**2/spot2
+              I=lux/300*concentration
+              k=2*math.pi/wl
+              # Same lossless sheet target as V24.3.1, at concentrated intensity.
+              chi3=(2/k)/(.75*I/(eps*c))
+              # Equivalent bulk susceptibility only for thin uniform sheet.
+              bulk=chi3/d
+              thin=d<=.05*wl
+              rows.append(dict(wavelength_nm=wl*1e9,aperture_um=D*1e6,f_number=F,source_half_angle_rad=theta,lux=lux,active_thickness_nm=d*1e9,relay_length_um=4*f*1e6,NA=na,spot_radius_um=math.sqrt(spot2)*1e6,concentration=concentration,required_sheet_chi3=chi3,required_bulk_chi3=bulk,thin_valid=thin,ratio_to_previous_dynamic_reference=chi3/5.120116599690257e-26))
+          valid=[r for r in rows if r['thin_valid']]
+          best=min(valid,key=lambda r:r['required_sheet_chi3'])
+          best10=min((r for r in valid if r['lux']==10),key=lambda r:r['required_sheet_chi3'])
+          summary=dict(count=len(rows),thin_count=len(valid),best=best,best10lux=best10,reference_passes=sum(r['ratio_to_previous_dynamic_reference']<=1 for r in valid),qualified=0)
+          print('GS_V256',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Optimistic diffraction spot area concentration; no throughput, aberration, vector propagation, spectral recombination or physical nonlinear film. Source angular radius independent of illuminance. Previous dynamic reference is a model value, not a universal bound. Fourier optics reference https://www.nat.vu.nl/~tvisser/PCFourierOptics.pdf'),open('results/physical.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v256-physical
+          path: results/
+  resonator:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/resonator.log
+          import numpy as np,itertools,json
+          from scipy.constants import c,epsilon_0
+          # Symmetric two-port side-coupled resonance on transparent background.
+          # t=1-gamma_e/(gamma-i Delta), r=t-1; gamma is amplitude decay.
+          # Kerr shift g U with optimistic uniform mode volume.
+          # Solve all real nonnegative steady-state roots, report local stability.
+          rows=[]
+          for wl,Q,Vscale,chi3,loss,lux,D,det in itertools.product((450e-9,550e-9,650e-9),(10.,100.,1e4,1e6),(.1,1.,10.),(1e-22,1e-18,1e-14,1e-10),(0.,.01,.1),(10.,1000.),(10e-6,1e-3),(3.,10.)):
+              omega=2*np.pi*c/wl; gamma=omega/(2*Q); ge=gamma*(1-loss)
+              V=Vscale*wl**3
+              # Uniform vacuum-like mode normalization, n=1, optimistic overlap.
+              g=3*omega*chi3/(4*epsilon_0*V)
+              Pin=lux/300*np.pi*(D/2)**2
+              drive=g*ge*Pin/gamma**3
+              # x=g U/gamma, x[1+(det-x)^2]=drive.
+              roots=np.roots([1,-2*det,1+det*det,-drive])
+              states=[]
+              for z in roots:
+                  if abs(z.imag)>1e-7*max(1,abs(z.real)) or z.real<0: continue
+                  x=float(z.real); delta=det-x
+                  r=-(1-loss)/(1-1j*delta); t=1+r
+                  R=float(abs(r)**2); T=float(abs(t)**2); A=1-R-T
+                  assert A>=-1e-10
+                  stable=1+det*det-4*det*x+3*x*x>0
+                  states.append(dict(x=x,R=R,T=T,A=A,stable=bool(stable)))
+              weakT=abs(1-(1-loss)/(1-1j*det))**2
+              # Follow low-energy branch; do not count inaccessible upper branch.
+              low=min(states,key=lambda s:s['x']) if states else None
+              ok=bool(low and low['stable'] and low['R']>=.5 and low['A']<=.02 and weakT>=.95)
+              rows.append(dict(wavelength_nm=wl*1e9,Q=Q,mode_volume_lambda3=Vscale,bulk_chi3=chi3,loss_fraction=loss,lux=lux,aperture_um=D*1e6,detuning_linewidths=det,drive=float(drive),weak_T=float(weakT),linewidth_nm=wl*1e9/Q,lifetime_s=1/(2*gamma),states=states,low_branch=low,proxy_pass=ok))
+          passes=[r for r in rows if r['proxy_pass']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),passes10lux=sum(r['lux']==10 for r in passes),best=min(passes,key=lambda r:r['bulk_chi3'],default=None),qualified=0)
+          print('GS_V260',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Ideal single resonance temporal coupled-mode theory; all aperture power coupled to one mode, optimistic uniform vacuum-like mode volume and Kerr coefficient. Local steady-state stability only, no sweep dynamics, broadband response, weak simultaneous signal or physical coupling design. Weak T is zero-power limit.'),open('results/resonator.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v260-resonator
+          path: results/
+  branch_audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/branch.log
+          import numpy as np,itertools,json
+          from scipy.optimize import brentq
+          # Dimensionless adiabatic continuation of Kerr resonator branches.
+          # d is cold detuning in amplitude half-width units; drive >= 0.
+          # Analytic folds partition the cubic into monotone intervals.
+          rows=[]
+          for d,loss in itertools.product((2.,3.,4.,5.,6.,8.,10.,15.,20.),(0.,.005,.01,.02,.05)):
+              folds=[(2*d-np.sqrt(d*d-3))/3,(2*d+np.sqrt(d*d-3))/3]
+              def drive(x): return x*(1+(d-x)**2)
+              up=drive(folds[0]); down=drive(folds[1])
+              def state(x):
+                  r=-(1-loss)/(1-1j*(d-x)); t=1+r
+                  R=float(abs(r)**2); T=float(abs(t)**2); A=1-R-T
+                  assert A>=-1e-12
+                  return R,T,A
+              # Include both folds and the resonant point in the drive grid.
+              powers=np.unique(np.r_[np.linspace(0,1.2*max(up,d),401),up,down,d])
+              def roots(p):
+                  bounds=[0.,*folds,max(2*d+1,p+1)]
+                  out=[]
+                  for l,h in zip(bounds[:-1],bounds[1:]):
+                      fl,fh=drive(l)-p,drive(h)-p
+                      if abs(fl)<1e-10: out.append(float(l))
+                      if fl*fh<0: out.append(float(brentq(lambda x:drive(x)-p,l,h)))
+                      if abs(fh)<1e-10: out.append(float(h))
+                  return sorted(set(out))
+              coldT=state(0)[1]
+              any_pass=0; up_pass=0; down_pass=0; both_pass=0
+              max_up=0.; max_any=0.
+              for p in powers:
+                  stable=[x for x in roots(p) if 1+d*d-4*d*x+3*x*x>1e-8]
+                  if not stable: continue
+                  ss=[state(x) for x in stable]
+                  def ok(s): return coldT>=.95 and s[0]>=.5 and s[2]<=.02
+                  # Adiabatic increasing drive follows lowest stable root;
+                  # decreasing drive follows highest stable root.
+                  any_pass+=int(any(map(ok,ss)))
+                  up_pass+=int(ok(ss[0])); down_pass+=int(ok(ss[-1]))
+                  both_pass+=int(all(map(ok,ss)))
+                  max_up=max(max_up,ss[0][0]); max_any=max(max_any,max(s[0] for s in ss))
+              rows.append(dict(detuning=d,loss=loss,cold_T=coldT,fold_up=float(up),fold_down=float(down),hysteresis_ratio=float(up/down),samples=len(powers),any_pass=any_pass,up_pass=up_pass,down_pass=down_pass,both_pass=both_pass,max_up_R=max_up,max_any_R=max_any))
+          summary=dict(count=len(rows),cold_transparent=sum(r['cold_T']>=.95 for r in rows),any_branch_cases=sum(r['any_pass']>0 for r in rows),increasing_cases=sum(r['up_pass']>0 for r in rows),both_direction_cases=sum(r['both_pass']>0 for r in rows),best_up=max(rows,key=lambda r:r['max_up_R'] if r['cold_T']>=.95 else -1),qualified=0)
+          print('GS_V261',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Adiabatic steady-state branch continuation, not time-domain dynamics. No absolute intensity calibration, simultaneous weak probe, broadband response or material realization. Sampled drive intervals may miss narrow passing regions.'),open('results/branch.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v261-branch
+          path: results/
+  coupled_resonance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/coupled.log
+          import numpy as np,itertools,json
+          from scipy.optimize import root
+          # Reciprocal two-port bright mode coupled to a dark Kerr mode.
+          # Time normalized to bright amplitude decay; incident power normalized.
+          # Conservative self-Kerr shifts, no imposed nonlinear loss.
+          rows=[]
+          for db,dd,J,gd,kb,kd in itertools.product((0.,3.,6.),(-3.,0.,3.),(.5,2.,5.),(.01,.1),(0.,1.),(-1.,1.)):
+              ge=.995
+              def unpack(v): return v[:2]+1j*v[2:]
+              def pack(z): return np.r_[z.real,z.imag]
+              def fun(v,p):
+                  b,d=unpack(v)
+                  return pack(np.array([(-1+1j*(db-kb*abs(b)**2))*b+1j*J*d+np.sqrt(ge*p),(-gd+1j*(dd-kd*abs(d)**2))*d+1j*J*b]))
+              def jac(v,p):
+                  h=1e-5
+                  return np.column_stack([(fun(v+e*h,p)-fun(v-e*h,p))/(2*h) for e in np.eye(4)])
+              def solve(p,v):
+                  s=root(fun,v,args=(p,),tol=1e-10)
+                  if np.linalg.norm(fun(s.x,p))>1e-7: return None
+                  b,d=unpack(s.x)
+                  r=-np.sqrt(ge)*b/np.sqrt(p); t=1+r
+                  R=float(abs(r)**2); T=float(abs(t)**2); A=1-R-T
+                  expected=2*((1-ge)*abs(b)**2+gd*abs(d)**2)/p
+                  if abs(A-expected)>1e-6 or A< -1e-7: return None
+                  eig=np.linalg.eigvals(jac(s.x,p))
+                  return s.x,R,T,A,float(max(eig.real))
+              powers=np.geomspace(1e-7,1e4,181)
+              def sweep(ps,v):
+                  out={}
+                  for p in ps:
+                      s=solve(p,v)
+                      if s is None: break
+                      v=s[0]; out[float(p)]=s
+                  return out
+              up=sweep(powers,np.zeros(4))
+              down=sweep(powers[::-1],up[float(powers[-1])][0]) if len(up)==len(powers) else {}
+              cold=up.get(float(powers[0]))
+              hits=[]; mismatch=0.; unstable=0
+              for p in powers:
+                  u=up.get(float(p)); v=down.get(float(p))
+                  if u is None or v is None: continue
+                  mismatch=max(mismatch,abs(u[1]-v[1]),abs(u[2]-v[2]))
+                  unstable+=int(max(u[4],v[4])>=0)
+                  if cold and cold[2]>=.95 and min(u[1],v[1])>=.5 and max(u[3],v[3])<=.02 and max(u[4],v[4])<0 and abs(u[1]-v[1])<=.01:
+                      hits.append(float(p))
+              complete=len(up)==len(down)==len(powers)
+              rows.append(dict(bright_detuning=db,dark_detuning=dd,coupling=J,dark_decay=gd,bright_kerr=kb,dark_kerr=kd,cold_T=None if cold is None else cold[2],up_points=len(up),down_points=len(down),max_branch_mismatch=mismatch,unstable_points=unstable,passing_points=len(hits),first_passing_drive=min(hits,default=None),proxy_pass=bool(complete and hits and mismatch<=.01 and unstable==0)))
+          passes=[r for r in rows if r['proxy_pass']]
+          summary=dict(count=len(rows),complete=sum(r['up_points']==r['down_points']==181 for r in rows),cold_transparent=sum(r['cold_T'] is not None and r['cold_T']>=.95 for r in rows),pointwise_passes=sum(r['passing_points']>0 for r in rows),proxy_passes=len(passes),best=min(passes,key=lambda r:r['first_passing_drive'],default=None),qualified=0)
+          print('GS_V262',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Dimensionless two-mode temporal coupled-mode steady-state continuation with numerical local Jacobian. Root continuation may miss disconnected branches and does not prove global monostability. No time-domain switching, absolute material calibration, simultaneous probe or broadband qualification.'),open('results/coupled.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v262-coupled
+          path: results/
+  transient_probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/transient.log
+          import numpy as np,itertools,json
+          from scipy.integrate import solve_ivp
+          from scipy.optimize import root
+          ge=.995; J=2.; gd=.01
+          def pack(z): return np.r_[z.real,z.imag]
+          def unpack(v): return v[:2]+1j*v[2:]
+          def rhs(v,s):
+              b,d=unpack(v)
+              return pack(np.array([-b+1j*J*d+np.sqrt(ge)*s,(-gd+1j*abs(d)**2)*d+1j*J*b]))
+          def jac(v,s):
+              h=1e-5
+              return np.column_stack([(rhs(v+h*e,s)-rhs(v-h*e,s))/(2*h) for e in np.eye(4)])
+          rows=[]; traces=[]
+          weak=np.sqrt(1e-7)
+          cold=root(rhs,np.zeros(4),args=(weak,),tol=1e-11).x
+          assert np.linalg.norm(rhs(cold,weak))<1e-9
+          for p in (20.,35.93813663804626,50.,100.,300.):
+              s=np.sqrt(p)
+              def evolve(v,amp):
+                  sol=solve_ivp(lambda t,y:rhs(y,amp),(0,2000),v,method='LSODA',rtol=1e-8,atol=1e-10,t_eval=np.r_[0,np.geomspace(.001,2000,600)])
+                  assert sol.success
+                  return sol
+              on=evolve(cold,s); hot=on.y[:,-1]; off=evolve(hot,weak)
+              b=unpack(hot)[0]; R=abs(np.sqrt(ge)*b/s)**2
+              T=abs(1-np.sqrt(ge)*b/s)**2
+              # Settling of state relative to final state, not output normalized by tiny input.
+              def settle(sol):
+                  e=np.linalg.norm(sol.y-sol.y[:,-1,None],axis=0)
+                  bad=np.where(e>.01*max(np.linalg.norm(sol.y[:,0]-sol.y[:,-1]),1e-12))[0]
+                  return float(sol.t[min(bad[-1]+1,len(sol.t)-1)]) if len(bad) else 0.
+              M=jac(hot,s)
+              residual=float(np.linalg.norm(rhs(hot,s)))
+              for w in (0.,.01,.1,1.,3.,10.,30.):
+                  # Real-quadrature linear response to complex upper sideband.
+                  # For w=0 evaluate separate in-phase and quadrature gains.
+                  if w==0:
+                      gains=[]
+                      for phase in (0.,np.pi/2):
+                          inp=np.exp(1j*phase)
+                          v=np.linalg.solve(-M,pack(np.array([np.sqrt(ge)*inp,0j])))
+                          gains.append(float(abs(inp-np.sqrt(ge)*unpack(v)[0])**2))
+                      signal=min(gains); idler=None; maxgain=max(gains)
+                  else:
+                      force=np.array([np.sqrt(ge),0.,-1j*np.sqrt(ge),0.],complex)/2
+                      v=np.linalg.solve(1j*w*np.eye(4)-M,force)
+                      upper=v[0]+1j*v[2]; lower=np.conj(v[0]-1j*v[2])
+                      signal=float(abs(1-np.sqrt(ge)*upper)**2)
+                      idler=float(2*ge*abs(lower)**2); maxgain=signal
+                  rows.append(dict(drive=p,offset=w,pump_R=float(R),pump_T=float(T),pump_A=float(1-R-T),residual=residual,max_eig=float(max(np.linalg.eigvals(M).real)),on_settle=settle(on),off_settle=settle(off),recovery_error=float(np.linalg.norm(off.y[:,-1]-cold)),probe_T=signal,probe_max_T=maxgain,idler_power=idler,proxy_pass=bool(w>0 and R>=.5 and 1-R-T<=.02 and residual<1e-6 and max(np.linalg.eigvals(M).real)<0 and .95<=signal<=1.05 and idler<=.01 and np.linalg.norm(off.y[:,-1]-cold)<1e-5)))
+              traces.append(dict(drive=p,on_t=on.t.tolist(),on_state=on.y.tolist(),off_t=off.t.tolist(),off_state=off.y.tolist()))
+          passes=[r for r in rows if r['proxy_pass']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),best=min(passes,key=lambda r:r['offset'],default=None),qualified=0)
+          print('GS_V263',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,traces=traces,limitations='Best V26.2 configuration only. Normalized time and frequency, coherent same-port frequency-offset probe, not angular selectivity. Small-signal linearization, no physical linewidth or susceptibility calibration, no broadband or material qualification.'),open('results/transient.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v263-transient
+          path: results/
+  dimensional:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/dimensional.log
+          import math,itertools,json
+          c=299792458.; eps=8.8541878128e-12
+          drive=35.93813663804626
+          rows=[]
+          # Energy-normalized TCMT: a_phys=sqrt(gamma/|g|)*a_norm,
+          # P_norm=|g| P_in/gamma^2. g=3 omega chi3/(4 eps V)
+          # under the same optimistic uniform vacuum-like convention as V26.0.
+          for wl,Q,Vscale,D,lux,eta in itertools.product((450e-9,550e-9,650e-9),(10.,100.,1e3,1e4,1e5,1e6,1e8),(.1,1.,10.),(1e-6,10e-6,100e-6,1e-3),(10.,100.,1000.),(.01,.1,1.)):
+              omega=2*math.pi*c/wl; gamma=omega/(2*Q)
+              V=Vscale*wl**3; P=eta*lux/300*math.pi*(D/2)**2
+              g=drive*gamma**2/P
+              chi=4*eps*V*g/(3*omega)
+              # Probe offset 10 gamma, exact conversion for positive frequency sideband.
+              probe_wl=2*math.pi*c/(omega+10*gamma)
+              on=50.36214128828104/gamma; off=8.38841252958196/gamma
+              rows.append(dict(wavelength_nm=wl*1e9,Q=Q,dark_Q=Q/.01,mode_volume_lambda3=Vscale,aperture_um=D*1e6,lux=lux,coupling_efficiency=eta,required_abs_bulk_chi3=chi,required_abs_g_rad_s_J=g,bright_linewidth_nm=wl*1e9/Q,dark_linewidth_nm=wl*1e9/Q*.01,probe_separation_nm=(wl-probe_wl)*1e9,on_s=on,off_s=off,kinetic_proxy=on<=.01 and off<=.1,chi3_proxy=chi<=1e-18))
+          passes=[r for r in rows if r['kinetic_proxy'] and r['chi3_proxy']]
+          summary=dict(count=len(rows),kinetic_passes=sum(r['kinetic_proxy'] for r in rows),chi3_proxy_passes=sum(r['chi3_proxy'] for r in rows),joint_proxy_passes=len(passes),best=min(rows,key=lambda r:r['required_abs_bulk_chi3']),best10lux=min((r for r in rows if r['lux']==10),key=lambda r:r['required_abs_bulk_chi3']),widest_joint=max(passes,key=lambda r:r['bright_linewidth_nm'],default=None),qualified=0)
+          print('GS_V264',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Dimensional mapping of one ideal V26.3 state. Required negative dark Kerr coefficient magnitude under optimistic uniform vacuum-like mode convention; 1e-18 bulk chi3 is an illustrative screening threshold, not a material bound. Coupling efficiency is assumed, not derived from radiance or geometry. Linewidth is cold bare-mode estimate, not nonlinear reflection bandwidth. No same-frequency angular selectivity, dispersion, material loss or synthesis validation.'),open('results/dimensional.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v264-dimensional
+          path: results/
+  broadband_budget:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/broadband.log
+          import math,itertools,json
+          c=299792458.; eps=8.8541878128e-12
+          drive=35.93813663804626
+          lo=450e-9; hi=650e-9; wl=550e-9
+          omega=2*math.pi*c/wl
+          rows=[]
+          # Optimistic disjoint spectral channels of constant fractional width.
+          # Flat spectral irradiance per logarithmic wavelength, perfect routing
+          # within each bin, no reuse of incident power across channels.
+          for Q,D,lux,Vscale,eta,fill in itertools.product((10.,100.,1e3,1e4,1e5,1e6,1e8),(10e-6,100e-6,1e-3),(10.,100.,1000.),(.1,1.,10.),(.1,1.),(.1,1.)):
+              gamma=omega/(2*Q)
+              n=max(1,math.ceil(math.log(hi/lo)*Q/fill))
+              P=eta*lux/300*math.pi*(D/2)**2
+              per=P/n
+              V=Vscale*wl**3
+              g=drive*gamma**2/per
+              chi=4*eps*V*g/(3*omega)
+              # Geometric active volume proxy only, excludes couplers and spacing.
+              totalV=n*V
+              thickness=totalV/(math.pi*(D/2)**2)
+              on=50.36214128828104/gamma
+              off=8.38841252958196/gamma
+              rows.append(dict(Q=Q,aperture_um=D*1e6,lux=lux,mode_volume_lambda3=Vscale,coupling_efficiency=eta,channel_spacing_fraction=fill,channels=n,total_power_W=P,per_channel_power_W=per,required_abs_bulk_chi3=chi,active_volume_equivalent_thickness_um=thickness*1e6,on_s=on,off_s=off,proxy_pass=chi<=1e-18 and thickness<=1e-3 and on<=.01 and off<=.1))
+          passes=[r for r in rows if r['proxy_pass']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),passes10lux=sum(r['lux']==10 for r in passes),best10lux=min((r for r in rows if r['lux']==10),key=lambda r:r['required_abs_bulk_chi3']),fewest_channels_pass=min(passes,key=lambda r:r['channels'],default=None),qualified=0)
+          print('GS_V265',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Optimistic spectral partition budget, not a broadband scattering simulation. Bare linewidth used as assumed channel width; no guarantee of reflection throughout bins. Flat log-spectrum and equal channel power, representative 550 nm material calibration, perfect independent routing apart from assumed efficiency. Active volume is a packing proxy, not a lower bound for overlapping modes. No angular selectivity, material loss, dispersion or fabrication validation.'),open('results/broadband.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v265-broadband
+          path: results/
+  inverse_broadband:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/inverse.log
+          import math,itertools,json
+          c=299792458.; eps=8.8541878128e-12
+          wl=550e-9; omega=2*math.pi*c/wl; drive=35.93813663804626
+          span=math.log(650/450)
+          rows=[]
+          # Invert the optimistic independent-channel budget. Extended source
+          # couples at most approximately one spatial mode per lambda^2 of etendue.
+          # This is a scalar paraxial proxy, not a general optical bound.
+          for lux,chi,Vscale,theta,D,eta in itertools.product((10.,100.,1000.),(1e-22,1e-20,1e-18,1e-16),(.1,1.,10.),(.0001,.001,.01,.1),(10e-6,100e-6,1e-3),(.1,1.)):
+              area=math.pi*(D/2)**2
+              modes=max(1.,area*math.pi*theta**2/wl**2)
+              P=eta*lux/300*area/modes
+              V=Vscale*wl**3
+              # n >= span Q; chi >= eps V drive omega span/(3 P Q)
+              qmin=eps*V*drive*omega*span/(3*P*chi)
+              qmax_time=min(.01*omega/(2*50.36214128828104),.1*omega/(2*8.38841252958196))
+              qmax_pack=area*1e-3/(V*span)
+              q=max(10.,qmin)
+              # Account for integer spectral channel rounding.
+              for _ in range(5):
+                  n=math.ceil(span*q)
+                  required=eps*V*drive*omega*n/(3*P*q*q)
+                  if required<=chi*(1+1e-12): break
+                  q*=math.sqrt(required/chi)*(1+1e-10)
+              n=math.ceil(span*q)
+              required=eps*V*drive*omega*n/(3*P*q*q)
+              thickness=n*V/area
+              rows.append(dict(lux=lux,assumed_abs_bulk_chi3=chi,mode_volume_lambda3=Vscale,source_half_angle_rad=theta,aperture_um=D*1e6,coupling_efficiency=eta,spatial_modes_proxy=modes,available_single_spatial_mode_power_W=P,minimum_Q=q,dark_Q=q/.01,channels=n,required_chi3=required,max_Q_time=qmax_time,max_Q_packing=qmax_pack,active_thickness_um=thickness*1e6,activation_s=2*q*50.36214128828104/omega,proxy_pass=bool(required<=chi*(1+1e-8) and q<=qmax_time and thickness<=1e-3)))
+          passes=[r for r in rows if r['proxy_pass']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),passes10lux=sum(r['lux']==10 for r in passes),best10lux=min((r for r in rows if r['lux']==10 and r['assumed_abs_bulk_chi3']==1e-18),key=lambda r:r['minimum_Q']),lowest_Q_pass=min(passes,key=lambda r:r['minimum_Q'],default=None),qualified=0)
+          print('GS_V266',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Optimistic inverse spectral budget with scalar etendue mode-count proxy for uniform incoherent circular source. One spatial mode only; packing excludes other spatial modes and couplers. Assumed negative Kerr magnitude and Q not material-derived. Bare linewidth channel coverage, no broadband scattering or same-frequency angular discrimination. Not a universal bound.'),open('results/inverse.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v266-inverse
+          path: results/
+  tolerance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/tolerance.log
+          import math,itertools,json
+          wl=550e-9; ng=1.5
+          rows=[]
+          # Preserve V26.2 bright internal loss budget .005 and dark decay .01.
+          # Dark mode optimistically spends its entire decay budget on absorption.
+          for Q,alpha,beta,dt,strain in itertools.product((8489131.386431986,1e8,84891313109.6794),(1e-8,1e-6,1e-4,.01,1.),(0.,1e-12,1e-10,1e-8,1e-6),(1.,60.),(0.,1e-12,1e-9,1e-6)):
+              qa=2*math.pi*ng/(wl*alpha)
+              bright_loss=Q/qa
+              dark_loss=100*Q/qa
+              # Differential drift of bright/dark modes, common drift excluded.
+              mismatch=2*Q*(abs(beta)*dt+abs(strain))
+              rows.append(dict(Q=Q,dark_Q=100*Q,absorption_per_m=alpha,differential_thermal_coefficient_per_K=beta,temperature_excursion_K=dt,differential_fractional_strain=strain,bright_absorption_fraction=bright_loss,dark_absorption_fraction=dark_loss,differential_detuning_bright_halfwidths=mismatch,max_bright_alpha=.005*2*math.pi*ng/(wl*Q),max_dark_alpha=2*math.pi*ng/(wl*100*Q),max_differential_beta=.1/(2*Q*dt),proxy_pass=bright_loss<=.005 and dark_loss<=1 and mismatch<=.1))
+          passes=[r for r in rows if r['proxy_pass']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),passes_by_Q={str(q):sum(r['Q']==q for r in passes) for q in (8489131.386431986,1e8,84891313109.6794)},target10lux=next(r for r in rows if r['Q']==84891313109.6794 and r['temperature_excursion_K']==60),qualified=0)
+          print('GS_V267',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Uniform full-overlap absorption Q estimate with assumed group index 1.5. Differential drift only; common spectral drift, scattering, thermorefractive noise, nonlinear loss and fabrication not modeled. Detuning tolerance 0.1 bright halfwidth is an assumed screen, not derived from coupled-mode performance. No actual material data. References: https://doi.org/10.1038/s41467-022-30966-5 and https://pmc.ncbi.nlm.nih.gov/articles/PMC7039911/'),open('results/tolerance.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v267-tolerance
+          path: results/
+  population_budget:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/population.log
+          import math,itertools,json
+          h=6.62607015e-34; c=299792458.; e=1.602176634e-19
+          wl=550e-9; photon=h*c/wl
+          rows=[]
+          # Optimistic photon-driven reversible electronic population model.
+          # Each absorbed photon creates at most one excitation, with optional
+          # assumed collective optical participation M, not carrier multiplication.
+          # Steady population p=rate*tau/(1+rate*tau).
+          for lux,N,A,tau,M in itertools.product((10.,100.,1000.),(1e14,1e16,1e18,1e20),(.001,.01,.02),(1e-6,1e-4,.001,.01,.02),(1,100,10000,1000000)):
+              I=lux/300
+              rate=A*I/(photon*N)
+              p=rate*tau/(1+rate*tau)
+              weak=rate/100*tau/(1+rate/100*tau)
+              # Poisson coverage of sites by excited domains; optimistic independent domains.
+              bright_coverage=-math.expm1(-M*p)
+              weak_coverage=-math.expm1(-M*weak)
+              # 90% recovery of population, not necessarily optical response.
+              recovery=math.log(10)*tau
+              response=math.log(10)/(rate+1/tau)
+              # Required sheet contrast for a lossless electric sheet at R=.5.
+              # Assume participating sites add coherently to real sheet susceptibility.
+              required_site_alpha_volume=2/(2*math.pi/wl)/(N*max(bright_coverage,1e-300))
+              rows.append(dict(lux=lux,site_density_m2=N,absorbed_fraction=A,lifetime_s=tau,assumed_collective_sites=M,bright_population=p,weak_population=weak,bright_coverage=bright_coverage,weak_coverage=weak_coverage,response_s=response,recovery_s=recovery,required_site_polarizability_volume_m3=required_site_alpha_volume,proxy_pass=bright_coverage>=.5 and weak_coverage<=.05 and response<=.01 and recovery<=.1))
+          passes=[r for r in rows if r['proxy_pass']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),passes10lux=sum(r['lux']==10 for r in passes),best10lux=min((r for r in passes if r['lux']==10),key=lambda r:r['required_site_polarizability_volume_m3'],default=None),best_independent=max((r for r in rows if r['assumed_collective_sites']==1 and r['lux']==10),key=lambda r:r['bright_coverage']),qualified=0)
+          print('GS_V270',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Hypothetical reversible electronic excitation, not chemical switching. Assumes constant absorption and one excitation per absorbed photon, representative wavelength and efficacy. Collective coverage is an assumed proxy, not derived from a Hamiltonian. Sheet polarizability requirement is optimistic coherent real contrast, not an actual optical prediction. No source discrimination, oscillator strength, thermal noise or material validation.'),open('results/population.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v270-population
+          path: results/
+  population_optics:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/population-optics.log
+          import math,itertools,json,cmath
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          N=1e18; bright=.8421072595355148; weak=.018289113662132005
+          rows=[]
+          # Equal oscillator strength in both electronic states, shifted transition.
+          # Passive Lorentz sheets, no negative absorption or oscillator creation.
+          def optical(wl,coverage,E0,E1,f,width):
+              w=2*math.pi*c/wl
+              def alpha(E):
+                  w0=E*e/hb; g=width*e/hb
+                  return e*e*f/(me*eps)/(w0*w0-w*w-1j*g*w)
+              sheet=N*((1-coverage)*alpha(E0)+coverage*alpha(E1))
+              t=2/(2-1j*w/c*sheet); r=t-1
+              T=abs(t)**2; R=abs(r)**2; A=1-T-R
+              assert A>=-1e-10
+              return T,R,A
+          for E0,E1,f,width in itertools.product((4.,6.,10.),(.1,1.,2.,3.,4.,6.),(1.,4.,16.),(.001,.01,.1,.5)):
+              spectra=[(optical(w*1e-9,weak,E0,E1,f,width),optical(w*1e-9,bright,E0,E1,f,width)) for w in range(450,651,2)]
+              T=min(a[0] for a,b in spectra); R=min(b[1] for a,b in spectra); A=max(max(a[2],b[2]) for a,b in spectra)
+              rows.append(dict(inactive_transition_eV=E0,active_transition_eV=E1,oscillator_strength=f,width_eV=width,min_weak_T=T,min_bright_R=R,max_absorption=A,proxy_pass=T>=.95 and R>=.5 and A<=.02))
+          # Diffusive or ballistic influence over a circular million-site domain.
+          # These are necessary kinematic scales only, not a derived interaction.
+          radius=math.sqrt(1e6/(math.pi*N))
+          propagation=[dict(available_time_s=t,domain_radius_m=radius,min_ballistic_speed_m_s=radius/t,min_diffusivity_m2_s=radius**2/(4*t)) for t in (1e-6,1e-4,.001,.0023025808427919107)]
+          passes=[r for r in rows if r['proxy_pass']]
+          transparent=[r for r in rows if r['min_weak_T']>=.95 and r['max_absorption']<=.02]
+          summary=dict(count=len(rows),transparent_low_loss=len(transparent),proxy_passes=len(passes),best_transparent=max(transparent,key=lambda r:r['min_bright_R'],default=None),propagation=propagation,qualified=0)
+          print('GS_V271',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Phenomenological equal-strength Lorentz oscillator shift between two electronic states. Oscillator strengths assumed, not derived from electron count or Hamiltonian. Uses V27.0 coverage without self-consistent absorption or kinetics; cannot establish source discrimination. Propagation estimates are kinematic only, not evidence of collective interaction.'),open('results/population-optics.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v271-population-optics
+          path: results/
+  density_optics:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/density.log
+          import math,itertools,json
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          ws=[2*math.pi*c/(w*1e-9) for w in range(450,651,5)]
+          rows=[]
+          # Uniform spectral power per sampled wavelength, constant efficacy.
+          # Self-consistent scalar population with absorption-driven excitation.
+          # Coverage is an optimistic assumed Poisson domain model.
+          for N,M,E0,E1,f,width in itertools.product((1e18,1e19,1e20,1e21),(1e4,1e6,1e8),(6.,10.),(.1,1.,3.),(1.,4.,16.),(.001,.01,.1)):
+              a0=[]; a1=[]
+              for w in ws:
+                  def alpha(E):
+                      return e*e*f/(me*eps)/((E*e/hb)**2-w*w-1j*width*e/hb*w)
+                  a0.append(alpha(E0)); a1.append(alpha(E1))
+              def spec(p):
+                  cov=-math.expm1(-M*p)
+                  out=[]
+                  for w,a,b in zip(ws,a0,a1):
+                      t=2/(2-1j*w/c*N*(a+cov*(b-a)))
+                      T=abs(t)**2; R=abs(t-1)**2; A=1-T-R
+                      assert A>=-1e-9
+                      out.append((T,R,max(0.,A)))
+                  return out
+              def rate(p,lux):
+                  return lux/300/N*sum(a[2]/(hb*w) for a,w in zip(spec(p),ws))/len(ws)
+              tau=.001
+              def residual(p,lux):
+                  return rate(p,lux)*(1-p)*tau-p
+              # Bracket sampled equilibria in log population, classify crossings.
+              grid=[0.]+[10**(-16+i*16/160) for i in range(161)]
+              def roots(lux):
+                  rr=[]; l=grid[0]; fl=residual(l,lux)
+                  for r in grid[1:]:
+                      fr=residual(r,lux)
+                      if fl*fr<0:
+                          a,b=l,r; fa=fl
+                          for _ in range(45):
+                              m=(a+b)/2; fm=residual(m,lux)
+                              if fa*fm<=0: b=m
+                              else: a=m; fa=fm
+                          rr.append(((a+b)/2,fl>0))
+                      l=r; fl=fr
+                  return rr
+              weak=roots(.1); bright=roots(10.)
+              if not weak or not bright: continue
+              pw=weak[0][0]; pb=bright[0][0]
+              sw=spec(pw); sb=spec(pb)
+              T=min(a[0] for a in sw); R=min(a[1] for a in sb); A=max(a[2] for a in sw+sb)
+              unique=len(weak)==len(bright)==1 and weak[0][1] and bright[0][1]
+              rows.append(dict(site_density_m2=N,collective_sites=M,inactive_eV=E0,active_eV=E1,oscillator_strength=f,width_eV=width,weak_population=pw,bright_population=pb,weak_roots=weak,bright_roots=bright,min_weak_T=T,min_bright_R=R,max_absorption=A,unique_sampled_stable=unique,proxy_pass=unique and T>=.95 and R>=.5 and A<=.02))
+          eligible=[r for r in rows if r['unique_sampled_stable'] and r['min_weak_T']>=.95 and r['max_absorption']<=.02]
+          summary=dict(expected=648,count=len(rows),eligible=len(eligible),proxy_passes=sum(r['proxy_pass'] for r in rows),best=max(eligible,key=lambda r:r['min_bright_R'],default=None),qualified=0)
+          print('GS_V272',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Phenomenological thin electric sheet; high densities may invalidate sheet or independent oscillator approximation. All absorption optimistically produces excitations. Assumed collective coverage and oscillator strength not atomistically derived. Sampled root crossings can miss tangent or closely spaced roots. No transient or simultaneous source selectivity validation.'),open('results/density.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v272-density
+          path: results/
+  refined_population:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/refined.log
+          import numpy as np
+          from scipy.optimize import brentq
+          from scipy.integrate import solve_ivp
+          import itertools,json,math
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          w=2*np.pi*c/(np.arange(450,651,2)*1e-9)
+          rows=[]
+          for N,M,E0,E1,width,tau in itertools.product((7e19,1e20,1.3e20),(5e7,1e8,2e8),(10.,12.,15.),(.5,1.,1.5),(.005,.01,.02),(.0005,.001,.002)):
+              def alpha(E):
+                  return e*e*16/(me*eps)/((E*e/hb)**2-w*w-1j*width*e/hb*w)
+              a,b=alpha(E0),alpha(E1)
+              # x=M*p improves numerical conditioning at tiny populations.
+              def spec(x):
+                  cov=-np.expm1(-max(0.,x))
+                  t=2/(2-1j*w/c*N*(a+cov*(b-a)))
+                  T=abs(t)**2; R=abs(t-1)**2; A=1-T-R
+                  assert np.min(A)>=-1e-9
+                  return T,R,np.maximum(A,0)
+              def rhs(x,lux):
+                  return float(M*lux/300/N*np.mean(spec(x)[2]/(hb*w))*(1-x/M)-x/tau)
+              grid=np.r_[0.,np.geomspace(1e-10,M,180)]
+              def roots(lux):
+                  vals=[rhs(x,lux) for x in grid]
+                  return [(brentq(lambda x:rhs(x,lux),l,r,xtol=1e-14),fl>0) for l,r,fl,fr in zip(grid[:-1],grid[1:],vals[:-1],vals[1:]) if fl*fr<0]
+              weak,bright=roots(.1),roots(10.)
+              if not weak or not bright: continue
+              x0,x1=weak[0][0],bright[0][0]
+              sw,sb=spec(x0),spec(x1)
+              T=float(min(sw[0])); R=float(min(sb[1])); A=float(max(max(sw[2]),max(sb[2])))
+              unique=len(weak)==len(bright)==1 and weak[0][1] and bright[0][1]
+              optical=bool(unique and T>=.95 and R>=.5 and A<=.02)
+              on=off=None
+              if optical:
+                  def settle(start,end,lux,limit):
+                      ts=np.linspace(0,limit,501)
+                      sol=solve_ivp(lambda t,y:[rhs(y[0],lux)],(0,limit),[start],t_eval=ts,rtol=1e-8,atol=1e-12,method='LSODA')
+                      if not sol.success: return None
+                      err=abs(sol.y[0]-end); tol=.01*max(abs(start-end),1e-12)
+                      bad=np.flatnonzero(err>tol)
+                      i=int(bad[-1]+1) if len(bad) else 0
+                      return float(ts[i]) if i<len(ts) else None
+                  on=settle(x0,x1,10.,.01); off=settle(x1,x0,.1,.1)
+              rows.append(dict(N=N,M=M,E0=E0,E1=E1,width=width,tau=tau,weak_coverage=float(-np.expm1(-x0)),bright_coverage=float(-np.expm1(-x1)),min_weak_T=T,min_bright_R=R,max_A=A,unique=bool(unique),optical_pass=optical,on_s=on,off_s=off,joint_proxy=bool(optical and on is not None and off is not None)))
+          passes=[r for r in rows if r['joint_proxy']]
+          eligible=[r for r in rows if r['unique'] and r['min_weak_T']>=.95 and r['max_A']<=.02]
+          summary=dict(count=len(rows),optical_passes=sum(r['optical_pass'] for r in rows),joint_proxy_passes=len(passes),best=max(eligible,key=lambda r:r['min_bright_R'],default=None),best_joint=max(passes,key=lambda r:r['min_bright_R'],default=None),qualified=0)
+          print('GS_V273',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Assumed oscillator strengths and collective domain sizes; no atomistic mapping. Sampled roots not proof of uniqueness. Population settling not necessarily optical settling. Separate illumination states, no simultaneous source preservation. Thin sheet approximation and unity excitation yield optimistic.'),open('results/refined.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v273-refined
+          path: results/
+  population_selectivity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/selectivity.log
+          import numpy as np
+          from scipy.optimize import brentq
+          import math,json,itertools
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34; kb=1.380649e-23
+          N=1.3e20; M=2e8; tau=.002
+          w=2*np.pi*c/(np.arange(450,651,2)*1e-9)
+          def alpha(E):
+              return e*e*16/(me*eps)/((E*e/hb)**2-w*w-1j*.02*e/hb*w)
+          a,b=alpha(15.),alpha(1.5)
+          def spec(x,theta=0.,pol='TE'):
+              Y=math.cos(theta) if pol=='TE' else 1/math.cos(theta)
+              t=2*Y/(2*Y-1j*w/c*N*(a-np.expm1(-x)*(b-a)))
+              T=abs(t)**2; R=abs(t-1)**2; A=1-T-R
+              assert np.min(A)>=-1e-9
+              return T,R,np.maximum(A,0)
+          def rhs(x,lux):
+              return float(M*lux/300/N*np.mean(spec(x)[2]/(hb*w))*(1-x/M)-x/tau)
+          x=brentq(lambda x:rhs(x,10.),0,M,xtol=1e-13)
+          pump=spec(x)
+          rows=[]
+          # Incoherent infinitesimal probe sees pump-established population.
+          # No interference grating or coherent population oscillation included.
+          for angle,pol in itertools.product((0.,.01,.1,1.,5.,15.,45.,75.),('TE','TM')):
+              T,R,A=spec(x,math.radians(angle),pol)
+              rows.append(dict(angle_deg=angle,polarization=pol,min_probe_T=float(min(T)),max_probe_T=float(max(T)),min_probe_R=float(min(R)),max_probe_A=float(max(A)),proxy_pass=bool(min(T)>=.95 and min(pump[1])>=.5)))
+          radius=math.sqrt(M/(math.pi*N))
+          # Hypothetical energy budget if each affected site incurs a positive
+          # free energy cost. Transition energy shift is NOT that cost.
+          energy=[]
+          for temp,cost in itertools.product((253.15,298.15,358.15),(0.,1e-9,1e-6,1e-3,.01)):
+              energy.append(dict(T_K=temp,assumed_cost_per_site_eV=cost,domain_cost_eV=M*cost,domain_cost_over_photon=M*cost/(hb*2*math.pi*c/550e-9/e),domain_cost_over_kBT=M*cost*e/(kb*temp)))
+          summary=dict(count=len(rows),pump_min_R=float(min(pump[1])),pump_coverage=float(-np.expm1(-x)),proxy_passes=sum(r['proxy_pass'] for r in rows),best_probe=max(rows,key=lambda r:r['min_probe_T']),normal_probe=rows[0],domain_radius_m=radius,one_photon_cost_per_site_eV=hb*2*math.pi*c/550e-9/e/M,qualified=0)
+          print('GS_V274',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,energy=energy,limitations='Frozen pump population, incoherent infinitesimal probe, isotropic tangential electric sheet. No coherent population oscillations or spatially resolved domains. Domain energy audit conditional on positive additive free energy cost; not a universal bound or transition shift energy. No atomistic mapping.'),open('results/selectivity.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v274-selectivity
+          path: results/
+  modal_population:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/modal-population.log
+          import numpy as np
+          from scipy.special import j1
+          import math,itertools,json
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          N=1.3e20; M=2e8
+          wl=np.arange(450,651,2)*1e-9; w=2*np.pi*c/wl
+          def alpha(E):
+              return e*e*16/(me*eps)/((E*e/hb)**2-w*w-1j*.02*e/hb*w)
+          a,b=alpha(15.),alpha(1.5)
+          cold=.00026427501149938577; hot=.8334360015510979
+          radius=math.sqrt(M/(math.pi*N))
+          def spec(cov,Y):
+              t=2*Y/(2*Y-1j*w/c*N*(a+cov*(b-a)))
+              T=abs(t)**2; R=abs(t-1)**2; A=1-T-R
+              assert np.min(A)>=-1e-9
+              return T,R,A
+          pump=spec(hot,1.)
+          rows=[]
+          # Hypothetical mode-addressed population: cross coupling given by
+          # squared Fourier overlap of a circular uniform domain.
+          # This is NOT derived from local electronic population dynamics.
+          for L,angle,pol in itertools.product((radius,1e-6,10e-6,100e-6,1e-3),(0.,.01,.1,1.,5.,15.,45.,75.),('TE','TM')):
+              theta=math.radians(angle); q=w/c*math.sin(theta)*L
+              overlap=np.ones_like(q); nz=q!=0
+              overlap[nz]=(2*j1(q[nz])/q[nz])**2
+              cov=cold+(hot-cold)*overlap
+              Y=math.cos(theta) if pol=='TE' else 1/math.cos(theta)
+              T,R,A=spec(cov,Y)
+              rows.append(dict(radius_m=L,angle_deg=angle,pol=pol,max_overlap=float(max(overlap)),min_probe_T=float(min(T)),max_probe_A=float(max(A)),sites_at_density=math.pi*L*L*N,proxy_pass=bool(min(T)>=.95 and max(A)<=.02 and min(pump[1])>=.5)))
+          passes=[r for r in rows if r['proxy_pass']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),physical_domain_radius_m=radius,physical_domain_passes=sum(r['proxy_pass'] and r['radius_m']==radius for r in rows),best_smallest=min(passes,key=lambda r:(r['radius_m'],r['angle_deg']),default=None),same_mode_passes=sum(r['proxy_pass'] and r['angle_deg']==0 for r in rows),qualified=0)
+          print('GS_V275',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Prescribed modal population overlap, not a microscopic mechanism. Circular aperture diffraction overlap is not evidence of independent electronic reservoirs. Larger radii do not recalculate excitation kinetics or energy budgets. Pump and probe coverage inherited from V27.3; no self-consistent multi-mode scattering. Same-mode discrimination not possible in this model.'),open('results/modal-population.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v275-modal-population
+          path: results/
+  domain_scaling:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/domain.log
+          import numpy as np
+          from scipy.special import j1
+          from scipy.optimize import brentq
+          import math,itertools,json
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          wl=np.arange(450,651,2)*1e-9; w=2*np.pi*c/wl
+          N=1.3e20
+          def alpha(E):
+              return e*e*16/(me*eps)/((E*e/hb)**2-w*w-1j*.02*e/hb*w)
+          a,b=alpha(15.),alpha(1.5)
+          def spec(cov,Y=1.):
+              t=2*Y/(2*Y-1j*w/c*N*(a+cov*(b-a)))
+              T=abs(t)**2; R=abs(t-1)**2; A=1-T-R
+              assert min(A)>=-1e-9
+              return T,R,np.maximum(A,0)
+          rows=[]
+          for L,tau in itertools.product((math.sqrt(2e8/(math.pi*N)),1e-6,10e-6,100e-6,1e-3),(.0005,.001,.002)):
+              M=math.pi*L*L*N
+              def rhs(x,lux):
+                  return float(M*lux/300/N*np.mean(spec(-np.expm1(-x))[2]/(hb*w))*(1-x/M)-x/tau)
+              grid=np.r_[0.,np.geomspace(1e-12,M,240)]
+              def roots(lux):
+                  vals=[rhs(x,lux) for x in grid]
+                  return [(brentq(lambda x:rhs(x,lux),l,r,xtol=1e-15),fl>0) for l,r,fl,fr in zip(grid[:-1],grid[1:],vals[:-1],vals[1:]) if fl*fr<0]
+              weak,bright=roots(.1),roots(10.)
+              if not weak or not bright: continue
+              cold,hot=[float(-np.expm1(-rr[0][0])) for rr in (weak,bright)]
+              unique=len(weak)==len(bright)==1 and weak[0][1] and bright[0][1]
+              pump=spec(hot); base=spec(cold)
+              for angle,pol in itertools.product((0.,.01,.1,1.,5.,15.,45.,75.),('TE','TM')):
+                  th=math.radians(angle); q=w/c*math.sin(th)*L
+                  overlap=np.ones_like(q); nz=q!=0; overlap[nz]=(2*j1(q[nz])/q[nz])**2
+                  T,R,A=spec(cold+(hot-cold)*overlap,math.cos(th) if pol=='TE' else 1/math.cos(th))
+                  good=bool(unique and min(base[0])>=.95 and min(pump[1])>=.5 and min(T)>=.95 and max(max(A),max(pump[2]),max(base[2]))<=.02)
+                  rows.append(dict(radius_m=L,sites=M,tau_s=tau,angle_deg=angle,pol=pol,cold_coverage=cold,hot_coverage=hot,unique=bool(unique),min_cold_T=float(min(base[0])),min_pump_R=float(min(pump[1])),min_probe_T=float(min(T)),max_A=float(max(max(A),max(pump[2]),max(base[2]))),proxy_pass=good))
+          passes=[r for r in rows if r['proxy_pass']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),passes_by_angle={str(angle):sum(r['angle_deg']==angle for r in passes) for angle in (0.,.01,.1,1.,5.,15.,45.,75.)},best_angle=min(passes,key=lambda r:(r['angle_deg'],r['radius_m']),default=None),qualified=0)
+          print('GS_V276',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Self-consistent separate pump and cold populations, assumed circular Fourier modal overlap for infinitesimal probe. No microscopic reservoir mechanism, no coherent or finite probe feedback, no transient or energy validation at enlarged domains. Sampled roots not proof of uniqueness.'),open('results/domain.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v276-domain
+          path: results/
+  lifetime_scaling:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/lifetime.log
+          import numpy as np
+          from scipy.special import j1
+          from scipy.optimize import brentq
+          import math,itertools,json
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          N=1.3e20; L0=math.sqrt(2e8/(math.pi*N))
+          w=2*np.pi*c/(np.arange(450,651,2)*1e-9)
+          def alpha(E):
+              return e*e*16/(me*eps)/((E*e/hb)**2-w*w-1j*.02*e/hb*w)
+          a,b=alpha(15.),alpha(1.5)
+          def spec(cov,Y=1.):
+              t=2*Y/(2*Y-1j*w/c*N*(a+cov*(b-a)))
+              T=abs(t)**2; R=abs(t-1)**2; A=1-T-R
+              assert min(A)>=-1e-9
+              return T,R,np.maximum(A,0)
+          rows=[]
+          for L,t0 in itertools.product((L0,1e-6,10e-6,100e-6,1e-3),(.00025,.0005,.001,.002)):
+              M=math.pi*L*L*N
+              tau=t0*(L0/L)**2
+              def rhs(x,lux):
+                  return float(M*tau*lux/300/N*np.mean(spec(-np.expm1(-x))[2]/(hb*w))*(1-x/M)-x)
+              grid=np.r_[0.,np.geomspace(1e-12,M,240)]
+              def roots(lux):
+                  vals=[rhs(x,lux) for x in grid]
+                  return [(brentq(lambda x:rhs(x,lux),l,r,xtol=1e-15),fl>0) for l,r,fl,fr in zip(grid[:-1],grid[1:],vals[:-1],vals[1:]) if fl*fr<0]
+              weak,bright=roots(.1),roots(10.)
+              if not weak or not bright: continue
+              cold,hot=[float(-np.expm1(-rr[0][0])) for rr in (weak,bright)]
+              unique=len(weak)==len(bright)==1 and weak[0][1] and bright[0][1]
+              pump=spec(hot); base=spec(cold)
+              for angle,pol in itertools.product((0.,.01,.1,1.,5.,15.,45.,75.),('TE','TM')):
+                  th=math.radians(angle); q=w/c*math.sin(th)*L
+                  overlap=np.ones_like(q); nz=q!=0; overlap[nz]=(2*j1(q[nz])/q[nz])**2
+                  T,R,A=spec(cold+(hot-cold)*overlap,math.cos(th) if pol=='TE' else 1/math.cos(th))
+                  optical=bool(unique and min(base[0])>=.95 and min(pump[1])>=.5 and min(T)>=.95 and max(max(A),max(pump[2]),max(base[2]))<=.02)
+                  speed=L/tau; diffusion=L*L/(4*tau)
+                  rows.append(dict(radius_m=L,sites=M,tau_s=tau,angle_deg=angle,pol=pol,cold_coverage=cold,hot_coverage=hot,min_cold_T=float(min(base[0])),min_pump_R=float(min(pump[1])),min_probe_T=float(min(T)),max_A=float(max(max(A),max(pump[2]),max(base[2]))),required_speed_m_s=speed,required_diffusivity_m2_s=diffusion,optical_proxy=optical,causal_proxy=bool(optical and speed<=c),illustrative_transport_proxy=bool(optical and speed<=1e6)))
+          passes=[r for r in rows if r['causal_proxy']]
+          transport=[r for r in rows if r['illustrative_transport_proxy']]
+          summary=dict(count=len(rows),optical_passes=sum(r['optical_proxy'] for r in rows),causal_passes=len(passes),illustrative_transport_passes=len(transport),best_angle=min(passes,key=lambda r:(r['angle_deg'],r['radius_m']),default=None),best_transport=min(transport,key=lambda r:(r['angle_deg'],r['radius_m']),default=None),qualified=0)
+          print('GS_V277',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Lifetime inverse area scaling imposed, not derived. Propagation within lifetime is an illustrative necessary condition for single excitation domain influence, not sufficient or universal. Speed ceiling 1e6 m/s illustrative only. Modal overlap prescribed; no microscopic interaction, transient or finite probe validation.'),open('results/lifetime.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v277-lifetime
+          path: results/
+  stochastic_domains:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/stochastic.log
+          import numpy as np
+          import math,json,itertools
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          N=1.3e20; L0=math.sqrt(2e8/(math.pi*N))
+          w=2*np.pi*c/(np.arange(450,651,2)*1e-9)
+          def alpha(E):
+              return e*e*16/(me*eps)/((E*e/hb)**2-w*w-1j*.02*e/hb*w)
+          a,b=alpha(15.),alpha(1.5)
+          rows=[]
+          # Birth-death process for whole-domain excitations. Each excitation
+          # optimistically activates the entire domain; no microscopic claim.
+          # Birth rate depends on optical state; death rate n/tau.
+          for L,t0,lux in itertools.product((L0,1e-6,10e-6,100e-6,1e-3),(.00025,.0005,.001,.002),(.1,10.)):
+              area=math.pi*L*L; tau=t0*(L0/L)**2
+              def spec(active):
+                  t=2/(2-1j*w/c*N*(b if active else a))
+                  T=abs(t)**2; R=abs(t-1)**2; A=1-T-R
+                  assert min(A)>=-1e-9
+                  return T,R,np.maximum(A,0)
+              cold,hot=spec(False),spec(True)
+              rates=[float(area*lux/300*np.mean(s[2]/(hb*w))) for s in (cold,hot)]
+              # Exact stationary weights: w0=1, wn=lambda0*tau*(lambda1*tau)^(n-1)/n!
+              # P(active)=lambda0/lambda1*(exp(lambda1*tau)-1)/(1+same).
+              z=rates[1]*tau
+              odds=rates[0]*tau*(math.expm1(z)/z if z else 1.)
+              p=odds/(1+odds)
+              T=(1-p)*cold[0]+p*hot[0]; R=(1-p)*cold[1]+p*hot[1]; A=(1-p)*cold[2]+p*hot[2]
+              sd=math.sqrt(p*(1-p))*abs(hot[1]-cold[1])
+              rows.append(dict(radius_m=L,reference_tau_s=t0,tau_s=tau,lux=lux,cold_birth_rate_s=rates[0],hot_birth_rate_s=rates[1],active_probability=p,min_mean_T=float(min(T)),min_mean_R=float(min(R)),max_mean_A=float(max(A)),max_instantaneous_R_sd=float(max(sd)),mean_cold_wait_s=1/rates[0]))
+          pairs=[]
+          for weak,bright in zip(rows[::2],rows[1::2]):
+              ok=weak['min_mean_T']>=.95 and bright['min_mean_R']>=.5 and max(weak['max_mean_A'],bright['max_mean_A'])<=.02
+              pairs.append(dict(weak=weak,bright=bright,optical_proxy=ok,noise_proxy=ok and bright['max_instantaneous_R_sd']<=.05))
+          summary=dict(count=len(rows),pairs=len(pairs),optical_passes=sum(p['optical_proxy'] for p in pairs),noise_passes=sum(p['noise_proxy'] for p in pairs),best=max(pairs,key=lambda p:p['bright']['min_mean_R']),qualified=0)
+          print('GS_V278',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,pairs=pairs,limitations='Alternative stochastic whole-domain binary activation model, not a unique discretization of V27.7. Assumes one absorbed photon activates entire domain, exponential independent excitation lifetimes and state-dependent Poisson arrivals. Incoherent time-averaged intensities; instantaneous single-domain noise not observer averaged noise. No mode selectivity, microscopic interaction or material validation.'),open('results/stochastic.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v278-stochastic
+          path: results/
+  stochastic_inverse:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/inverse.log
+          import numpy as np
+          from scipy.special import j1
+          import math,json,itertools
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          N=1.3e20; w=2*np.pi*c/(np.arange(450,651,2)*1e-9)
+          def alpha(E):
+              return e*e*16/(me*eps)/((E*e/hb)**2-w*w-1j*.02*e/hb*w)
+          a,b=alpha(15.),alpha(1.5)
+          def spec(s,Y=1.):
+              t=2*Y/(2*Y-1j*w/c*N*s)
+              T=abs(t)**2; R=abs(t-1)**2; A=1-T-R
+              assert min(A)>=-1e-9
+              return T,R,np.maximum(A,0)
+          cold,hot=spec(a),spec(b)
+          def probability(r0,r1,tau):
+              z=r1*tau
+              if z>700: return 1.
+              odds=r0*tau*(math.expm1(z)/z if z else 1.)
+              return odds/(1+odds)
+          rows=[]
+          for L,z,angle in itertools.product((.7e-6,1e-6,10e-6,100e-6,1e-3),(.1,.3,1.,2.,3.,4.,5.,6.,8.,10.,15.,20.),(0.,.01,.1,1.,5.,15.,45.,75.)):
+              area=math.pi*L*L
+              r0,r1=[float(area*10/300*np.mean(s[2]/(hb*w))) for s in (cold,hot)]
+              tau=z/r1
+              pw,pb=probability(r0/100,r1/100,tau),probability(r0,r1,tau)
+              Tw=(1-pw)*cold[0]+pw*hot[0]
+              Rb=(1-pb)*cold[1]+pb*hot[1]
+              Ab=(1-pb)*cold[2]+pb*hot[2]
+              q=w/c*math.sin(math.radians(angle))*L
+              overlap=np.ones_like(q); nz=q!=0; overlap[nz]=(2*j1(q[nz])/q[nz])**2
+              pc=spec(a,math.cos(math.radians(angle)))
+              ph=spec(a+overlap*(b-a),math.cos(math.radians(angle)))
+              Tp=(1-pb)*pc[0]+pb*ph[0]
+              Ap=(1-pb)*pc[2]+pb*ph[2]
+              sd=float(max(math.sqrt(pb*(1-pb))*abs(hot[1]-cold[1])))
+              A=float(max(max(Ab),max(Ap),max((1-pw)*cold[2]+pw*hot[2])))
+              optical=bool(min(Tw)>=.95 and min(Rb)>=.5 and min(Tp)>=.95 and A<=.02)
+              # Cold waiting time is a diagnostic, not a full switching time.
+              rows.append(dict(radius_m=L,sites=N*area,angle_deg=angle,hot_birth_lifetime=z,tau_s=tau,weak_probability=pw,bright_probability=pb,min_weak_T=float(min(Tw)),min_bright_R=float(min(Rb)),min_probe_T=float(min(Tp)),max_A=A,reflection_sd=sd,mean_cold_wait_s=1/r0,required_speed_m_s=L/tau,photon_energy_per_site_eV=hb*2*math.pi*c/550e-9/e/(N*area),optical_proxy=optical,joint_proxy=bool(optical and sd<=.05 and L/tau<=1e6 and 1/r0<=.01)))
+          passes=[r for r in rows if r['joint_proxy']]
+          summary=dict(count=len(rows),optical_passes=sum(r['optical_proxy'] for r in rows),joint_proxy_passes=len(passes),best=min(passes,key=lambda r:(r['angle_deg'],r['radius_m']),default=None),qualified=0)
+          print('GS_V279',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Binary domain birth-death model; modal overlap prescribed, not derived. Lifetime chosen by inverse hot-state birth rate. Cold waiting time is not switching time; no recovery or coherence validation. Single-domain instantaneous noise and illustrative transport threshold. Photon energy per site conditional on additive cost.'),open('results/inverse.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v279-stochastic-inverse
+          path: results/
+  microscopic_audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/microscopic.log
+          import numpy as np
+          from scipy.linalg import eigh_tridiagonal
+          from scipy.optimize import brentq
+          import math,itertools,json
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          N=1.3e20; w=2*np.pi*c/(np.arange(450,651,2)*1e-9)
+          def alpha(E):
+              return e*e*16/(me*eps)/((E*e/hb)**2-w*w-1j*.02*e/hb*w)
+          def absorb(a):
+              t=2/(2-1j*w/c*N*a)
+              return np.maximum(1-abs(t)**2-abs(t-1)**2,0)
+          ac,ah=absorb(alpha(15.)),absorb(alpha(1.5))
+          kinetics=[]; transport=[]
+          for L,z in itertools.product((10e-6,100e-6,1e-3),(8.,10.,15.,20.)):
+              r0,r1=[float(math.pi*L*L*10/300*np.mean(A/(hb*w))) for A in (ac,ah)]
+              tau=z/r1
+              # Column generator in dimensionless time; integrate directly
+              # with a stiff solver rather than dividing by tiny probabilities.
+              from scipy.integrate import solve_ivp
+              from scipy.sparse import diags
+              n=np.arange(161,dtype=float)
+              def model(scale):
+                  birth=np.full(len(n),r1*tau*scale); birth[0]=r0*tau*scale; birth[-1]=0
+                  death=n
+                  logp=np.r_[0.,np.cumsum(np.log(birth[:-1]/death[1:]))]
+                  p=np.exp(logp-max(logp)); p/=sum(p)
+                  assert p[-1]<1e-20
+                  Q=diags([birth[:-1],-birth-death,death[1:]],[-1,0,1],format='csc')
+                  assert np.max(np.abs(np.asarray(Q.sum(axis=0))))<1e-12
+                  assert np.linalg.norm(Q@p,1)<1e-10
+                  return p,Q
+              weak,bright=model(.01),model(1.)
+              def settle(initial,target,limit):
+                  p,Q=target
+                  tol=.01*abs(initial[0][0]-p[0])
+                  def event(t,y): return abs(y[0]-p[0])-tol
+                  event.terminal=True
+                  event.direction=-1
+                  sol=solve_ivp(lambda t,y:Q@y,(0,limit/tau),initial[0],method='BDF',jac=Q,rtol=1e-9,atol=1e-12,events=event)
+                  if not sol.success: raise RuntimeError(sol.message)
+                  assert np.max(np.abs(sol.y.sum(axis=0)-1))<1e-7
+                  assert np.min(sol.y)>-1e-8
+                  return float(sol.t_events[0][0]*tau) if len(sol.t_events[0]) else None
+              on=settle(weak,bright,.01); off=settle(bright,weak,.1)
+              kinetics.append(dict(radius_m=L,z=z,tau_s=tau,weak_active=float(1-weak[0][0]),bright_active=float(1-bright[0][0]),on_s=on,off_s=off,kinetic_proxy=on is not None and off is not None))
+              for pitch,J,T2 in itertools.product((.1e-9,.3e-9,1e-9),(.01,.1,1.),(1e-14,1e-12,1e-10,1e-8)):
+                  v=2*J*e*pitch/hb
+                  # 1D nearest-neighbor tight-binding maximum group speed.
+                  # Ballistic coherence length and illustrative random-walk D.
+                  ell=v*T2; D=v*v*T2/2
+                  transport.append(dict(radius_m=L,z=z,pitch_m=pitch,J_eV=J,T2_s=T2,max_group_speed_m_s=v,ballistic_coherence_m=ell,diffusion_m2_s=D,required_speed_m_s=L/tau,required_diffusion_m2_s=L*L/(4*tau),ballistic_proxy=bool(v*tau>=L and ell>=L),diffusion_proxy=bool(4*D*tau>=L*L)))
+          summary=dict(kinetic_count=len(kinetics),kinetic_passes=sum(r['kinetic_proxy'] for r in kinetics),transport_count=len(transport),ballistic_passes=sum(r['ballistic_proxy'] for r in transport),diffusion_passes=sum(r['diffusion_proxy'] for r in transport),leading_kinetics=next(r for r in kinetics if r['radius_m']==1e-3 and r['z']==15.),qualified=0)
+          print('GS_V280',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,kinetics=kinetics,transport=transport,limitations='Binary domain Markov kinetics, direct stiff integration; null indicates threshold not reached within time limit. First threshold crossing is not a proof of sustained settling. Tight-binding speed and random-walk diffusion are illustrative, not derived from material. Transport does not establish collective optical coupling. No simultaneous optical recalculation or atomistic qualification.'),open('results/microscopic.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v280-microscopic
+          path: results/
+  atomic_consistency:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          mkdir -p results
+          python -u - <<'PY' | tee results/atomic.log
+          import math,itertools,json
+          hbar=6.582119569e-16
+          N=1.3e20; f=16.; width=.02
+          rows=[]
+          for L,a,J,layers in itertools.product((10e-6,100e-6,1e-3),(.1e-9,.2e-9,.3e-9,.5e-9,1e-9),(.01,.1,1.),(1,4,16,64)):
+              tau=9.745269366069209e-9*(1e-3/L)**2
+              density=layers/a**2
+              thickness=layers*a
+              v=2*J*a/hbar
+              # Lorentz damping width gamma*hbar; amplitude decay 2/gamma.
+              T2=2*hbar/width
+              ell=v*T2
+              required_T2=L/v
+              max_width=2*hbar/required_T2
+              # TRK budget if f=16 is assigned to each effective optical site.
+              electrons_area=N*f
+              electrons_per_lattice_site=electrons_area/density
+              packing=density>=N
+              thin=thickness<=450e-9*.05
+              coherent=ell>=L and v*tau>=L
+              rows.append(dict(radius_m=L,pitch_m=a,J_eV=J,layers=layers,thickness_m=thickness,lattice_density_m2=density,required_oscillator_electrons_m2=electrons_area,min_active_electrons_per_lattice_site=electrons_per_lattice_site,group_speed_m_s=v,optical_T2_s=T2,coherence_length_m=ell,required_T2_s=required_T2,max_compatible_width_eV=max_width,linewidth_reduction=width/max_width,packing_proxy=packing,thin_proxy=thin,shared_coherence_proxy=coherent,joint_proxy=packing and thin and coherent))
+          eligible=[r for r in rows if r['packing_proxy'] and r['thin_proxy']]
+          summary=dict(count=len(rows),packing_thin_passes=len(eligible),shared_coherence_passes=sum(r['shared_coherence_proxy'] for r in rows),joint_passes=sum(r['joint_proxy'] for r in rows),best=min(eligible,key=lambda r:r['linewidth_reduction'],default=None),best_mm=min((r for r in eligible if r['radius_m']==1e-3),key=lambda r:r['linewidth_reduction'],default=None),qualified=0)
+          print('GS_V281',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Square lattice packing and equal layer spacing proxies. TRK electron budget necessary only; no actual composition. Optical Lorentz damping tied to transport coherence only in shared-coherence hypothesis; separate dark coherence may differ and requires microscopic coupling derivation. No optical recalculation, no material qualification.'),open('results/atomic.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v281-atomic-consistency
+          path: results/
+  hybrid_coherence:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/hybrid.log
+          import numpy as np
+          import math,itertools,json
+          hb=6.582119569e-16
+          v=2*1.*.3e-9/hb
+          rows=[]
+          for L,g,delta,gd in itertools.product((10e-6,100e-6,1e-3),np.geomspace(1e-8,.1,15),(-.1,-.02,-.002,0.,.002,.02,.1),(1e-9,1e-7,1e-5,1e-3)):
+              H=np.array([[-.5j*.02,g],[g,delta-.5j*gd]],complex)
+              ev,U=np.linalg.eig(H)
+              for i in range(2):
+                  u=U[:,i]; weight=float(abs(u[0])**2/np.sum(abs(u)**2))
+                  width=float(-2*ev[i].imag)
+                  assert width>0
+                  assert abs(width-(weight*.02+(1-weight)*gd))<1e-10
+                  T2=2*hb/width; ell=v*T2
+                  rows.append(dict(radius_m=L,coupling_eV=float(g),detuning_eV=delta,dark_width_eV=gd,hybrid_width_eV=width,bright_weight=weight,T2_s=T2,optimistic_coherence_m=ell,coherence_proxy=bool(ell>=L),participation_proxy=bool(weight>=.01),joint_proxy=bool(ell>=L and weight>=.01)))
+          eligible=[r for r in rows if r['coherence_proxy']]
+          summary=dict(count=len(rows),coherence_passes=len(eligible),participation_passes=sum(r['participation_proxy'] for r in rows),joint_passes=sum(r['joint_proxy'] for r in rows),best_by_radius={str(L):max((r for r in eligible if r['radius_m']==L),key=lambda r:r['bright_weight'],default=None) for L in (10e-6,100e-6,1e-3)},analytic_bright_weight_upper={str(L):min(1.,2*hb*v/L/.02) for L in (10e-6,100e-6,1e-3)},qualified=0)
+          print('GS_V282',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Passive two-mode linear Hamiltonian with independent diagonal losses. Bright weight is a participation proxy, not optical oscillator strength or nonlinear modulation. 1 percent threshold illustrative. Optimistically assigns full lattice group speed to hybrid modes. No microscopic material or nonlinear scattering qualification.'),open('results/hybrid.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v282-hybrid-coherence
+          path: results/
+  dispersive_interaction:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/dispersive.log
+          import numpy as np
+          import math,itertools,json
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          N=1.3e20; w=2*np.pi*c/(np.arange(450,651,2)*1e-9)
+          def spec(E,f):
+              a=e*e*f/(me*eps)/((E*e/hb)**2-w*w-1j*.02*e/hb*w)
+              t=2/(2-1j*w/c*N*a)
+              T=abs(t)**2; R=abs(t-1)**2; A=1-T-R
+              assert min(A)>=-1e-9
+              return T,R,np.maximum(A,0)
+          rows=[]
+          # Density-density coupling U n_dark n_bright. For one normalized
+          # dark excitation uniformly spread over M sites, local shift U/M.
+          # Also report inverse local shift needed, without treating optical
+          # transition shift as an actual stored ground-state energy cost.
+          for L,E0,f,U,nd in itertools.product((10e-6,100e-6,1e-3),(4.,6.,10.,15.),(1.,4.,16.),(.01,.1,1.,10.),(1.,15.,100.)):
+              M=math.pi*L*L*N
+              shift=U*nd/M
+              cold=spec(E0,f); hot=spec(E0-shift,f)
+              optical=bool(min(cold[0])>=.95 and min(hot[1])>=.5 and max(max(cold[2]),max(hot[2]))<=.02)
+              rows.append(dict(radius_m=L,sites=M,cold_transition_eV=E0,oscillator_strength=f,local_interaction_eV=U,dark_excitations=nd,local_shift_eV=shift,min_cold_T=float(min(cold[0])),min_hot_R=float(min(hot[1])),max_A=float(max(max(cold[2]),max(hot[2]))),required_U_for_1eV_shift=M/nd,proxy_pass=optical))
+          inverse=[]
+          for E0,f in itertools.product((4.,6.,10.,15.),(1.,4.,16.)):
+              cold=spec(E0,f)
+              if min(cold[0])<.95 or max(cold[2])>.02: continue
+              for E1 in np.linspace(.1,E0,500):
+                  hot=spec(float(E1),f)
+                  if min(hot[1])>=.5 and max(hot[2])<=.02:
+                      inverse.append(dict(cold_eV=E0,hot_eV=float(E1),f=f,required_shift_eV=float(E0-E1),min_hot_R=float(min(hot[1]))))
+          best=min(inverse,key=lambda r:r['required_shift_eV'],default=None)
+          summary=dict(count=len(rows),proxy_passes=sum(r['proxy_pass'] for r in rows),max_local_shift_eV=max(r['local_shift_eV'] for r in rows),inverse_optical_count=len(inverse),minimum_required_shift=best,qualified=0)
+          print('GS_V283',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,inverse=inverse,limitations='Local density-density interaction with uniform normalized dark excitation. No collective phase transition or long-range interaction included. Dark population prescribed, not derived. Transition shift not ground-state energy cost. Independent Lorentz sheet, no simultaneous probe or atomistic validation.'),open('results/dispersive.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v283-dispersive
+          path: results/
+  critical_correlations:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/critical.log
+          import math,itertools,json
+          kb=8.617333262e-5
+          N=1.3e20
+          # Exact zero-field 2D square-lattice Ising axial correlation
+          # length above Tc: xi/a = 1/(-2K-log(tanh(K))).
+          # A Gaussian fluctuation-response diagnostic is separate.
+          Kc=.5*math.log(1+math.sqrt(2))
+          rows=[]
+          for T,a,L,nd,U,delta in itertools.product((253.15,298.15,358.15),(.1e-9,.3e-9,1e-9),(10e-6,100e-6,1e-3),(1,15,100),(.01,.1,1.,10.),(1e-2,1e-4,1e-6,1e-8)):
+              K=Kc/(1+delta)
+              xi=a/(-2*K-math.log(math.tanh(K)))
+              J=K*kb*T
+              M=math.pi*L*L*N
+              # Optimistic uniform conjugate field from total interaction U*nd.
+              h=U*nd/M
+              # Finite-size critical scaling proxy, unit amplitude assumed.
+              # susceptibility per site in units of inverse kBT.
+              chi=min(xi/a,L/a)**1.75
+              # FDT: Var(mean order)=chi/M; cap not used to hide invalid regime.
+              sd=math.sqrt(chi/M)
+              response=chi*h/(kb*T)
+              linear_valid=response<=.1 and sd<=.1
+              rows.append(dict(T_K=T,pitch_m=a,radius_m=L,excitations=nd,interaction_eV=U,reduced_temperature=delta,J_eV=J,correlation_length_m=xi,domain_sites=M,field_eV=h,dimensionless_susceptibility_proxy=chi,linear_order_shift=response,order_sd=sd,linear_regime_proxy=linear_valid,correlation_proxy=xi>=L,noise_proxy=sd<=.05,required_T_offset_K=T*delta/(1+delta),qualified=False))
+          eligible=[r for r in rows if r['correlation_proxy'] and r['noise_proxy'] and r['linear_regime_proxy']]
+          summary=dict(count=len(rows),correlation_passes=sum(r['correlation_proxy'] for r in rows),correlation_noise_linear_passes=len(eligible),best_valid=max(eligible,key=lambda r:r['linear_order_shift'],default=None),qualified=0)
+          print('GS_V284',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Exact infinite square Ising zero-field axial correlation length above Tc; susceptibility finite-size scaling with assumed unit amplitude is only a proxy. Domain site density includes effective layers, not a solved multilayer Ising model. J retuned independently for each temperature; no fixed material thermal robustness. Linear response not valid for large shifts. No dynamics, optical mapping or source selectivity. No material qualification.'),open('results/critical.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v284-critical
+          path: results/
+  fixed_critical:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/fixed.log
+          import math,itertools,json
+          kb=8.617333262e-5; Kc=.5*math.log(1+math.sqrt(2)); N=1.3e20
+          temps=[253.15+5*i for i in range(22)]
+          rows=[]
+          for Tc,a,L,nd,U in itertools.product((100.,200.,250.,253.,253.149,253.149999,298.15,358.149),(.1e-9,.3e-9,1e-9),(10e-6,100e-6,1e-3),(15,100),(.1,1.,10.)):
+              J=Kc*kb*Tc; M=math.pi*L*L*N
+              samples=[]
+              for T in temps:
+                  if T<=Tc:
+                      samples.append(dict(T_K=T,disordered=False,proxy=False))
+                      continue
+                  K=J/(kb*T)
+                  xi=a/(-2*K-math.log(math.tanh(K)))
+                  chi=max(1.,min(xi/a,L/a)**1.75)
+                  sd=math.sqrt(chi/M); response=chi*U*nd/(M*kb*T)
+                  samples.append(dict(T_K=T,disordered=True,xi_m=xi,order_sd=sd,linear_shift=response,proxy=bool(xi>=L and sd<=.05 and .01<=response<=.1)))
+              valid=[s for s in samples if s['disordered']]
+              rows.append(dict(Tc_K=Tc,J_eV=J,pitch_m=a,radius_m=L,excitations=nd,U_eV=U,temperature_passes=sum(s['proxy'] for s in samples),all_temperatures=all(s['proxy'] for s in samples),min_xi_m=min((s['xi_m'] for s in valid),default=0),min_linear_shift=min((s['linear_shift'] for s in valid),default=0),samples=samples))
+          summary=dict(count=len(rows),temperature_samples=len(temps),full_range_passes=sum(r['all_temperatures'] for r in rows),best=max(rows,key=lambda r:(r['temperature_passes'],r['min_xi_m'])),qualified=0)
+          print('GS_V285',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Fixed J square Ising disordered branch only. Below critical point not evaluated. Susceptibility amplitude assumed, 1 percent order shift illustrative, no optical mapping. Temperature grid is sampled not continuous. No material qualification.'),open('results/fixed.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v285-fixed-critical
+          path: results/
+  dipolar_collective:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/dipolar.log
+          import math,itertools,json
+          # Optimistic absolute dipole interaction bound, no cancellation.
+          # 2D square lattice sum of 1/r^3 converges; bound tail by
+          # grouping Chebyshev shells (8n sites, r>=n*a).
+          kb=8.617333262e-5; coul=14.399645478
+          S=8*math.pi**2/6
+          rows=[]
+          for a,d,er,L,n in itertools.product((.2,.3,.5,1.),(.1,1.,5.,10.),(1.,4.,10.,30.),(10e-6,100e-6,1e-3),(1,15,100)):
+              # a in nm, d in e Angstrom. Maximum angular factor 2.
+              pair=2*coul*d*d/(er*(10*a)**3)
+              M=math.pi*(L/(a*1e-9))**2
+              # Uniform normalized excitation density: row sum bound on shift.
+              shift=pair*S*n/M
+              # Direct interaction at domain radius, not a correlation length.
+              far=2*coul*d*d*n/(er*(L*1e10)**3)
+              rows.append(dict(pitch_nm=a,dipole_eA=d,relative_permittivity=er,radius_m=L,excitations=n,sites=M,nearest_pair_bound_eV=pair,lattice_row_sum_bound_eV=pair*S,uniform_shift_bound_eV=shift,far_field_bound_eV=far,shift_to_required=shift/4.374749498997996,far_to_kBT_85C=far/(kb*358.15),optical_shift_proxy=shift>=4.374749498997996))
+          summary=dict(count=len(rows),optical_shift_passes=sum(r['optical_shift_proxy'] for r in rows),best=max(rows,key=lambda r:r['uniform_shift_bound_eV']),qualified=0)
+          print('GS_V286',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Absolute upper bound for pairwise point dipoles on a single square lattice, uniform normalized excitations, static scalar screening, no cancellations. Extreme dipoles and small spacing may invalidate point approximation. No collective instability, exchange, cavity mediation or optical response calculation. No material qualification.'),open('results/dipolar.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v286-dipolar
+          path: results/
+  collective_photonic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/photonic.log
+          import math,itertools,json
+          hbar=1.054571817e-34; c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19
+          N=1.3e20; target=4.374749498997996
+          rows=[]
+          for L,wl,d,er,depth,n in itertools.product((10e-6,100e-6,1e-3),(450e-9,550e-9,650e-9),(.1,1.,5.),(1.,4.,10.),(.1,1.,10.),(1,15,100)):
+              area=math.pi*L*L; M=area*N; omega=2*math.pi*c/wl
+              V=area*depth*wl
+              g=d*e*1e-10*math.sqrt(hbar*omega/(2*eps*er*V))/e
+              G=g*math.sqrt(M)
+              # Resonant independent two-level ensemble, prescribed
+              # population difference M-2n. Stable difference formula.
+              shift=G*(2*n/M)/(1+math.sqrt(1-2*n/M))
+              energy=hbar*omega/e
+              valid=G/energy<=.1
+              rows.append(dict(radius_m=L,wavelength_m=wl,dipole_eA=d,relative_permittivity=er,mode_depth_wavelengths=depth,mode_volume_m3=V,sites=M,excitations=n,single_coupling_eV=g,collective_coupling_eV=G,linear_splitting_eV=2*G,population_polariton_shift_eV=shift,shift_to_previous_target=shift/target,rwa_proxy=valid,diagnostic_shift_pass=valid and shift>=target))
+          valid=[r for r in rows if r['rwa_proxy']]
+          summary=dict(count=len(rows),rwa_proxy_count=len(valid),diagnostic_shift_passes=sum(r['diagnostic_shift_pass'] for r in rows),best_valid=max(valid,key=lambda r:r['population_polariton_shift_eV'],default=None),max_collective_coupling_eV=max(r['collective_coupling_eV'] for r in rows),qualified=0)
+          print('GS_V287',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Resonant uniform Tavis-Cummings linearized population difference model; no full quantum few-excitation spectrum, losses, oscillator-strength consistency, mode engineering, pump power, broadband optical response or probe selectivity. Previous Lorentz transition shift is a diagnostic scale, not a universal polariton requirement. RWA threshold illustrative. No material qualification.'),open('results/photonic.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v287-collective-photonic
+          path: results/
+  oscillator_redistribution:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/redistribution.log
+          import numpy as np
+          import itertools,json,math
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          w=2*np.pi*c/(np.arange(400,701,2)*1e-9)
+          def alpha(E,width):
+              return e*e/(me*eps)/((E*e/hb)**2-w*w-1j*width*e/hb*w)
+          def spec(a):
+              t=2/(2-1j*w/c*a); T=abs(t)**2; R=abs(t-1)**2; A=1-T-R
+              assert min(A)>=-1e-9
+              return float(min(T)),float(min(R)),float(max(A))
+          rows=[]
+          for N,f,E0,E1,width in itertools.product((1e19,1.3e20,1e21),(1.,4.,16.),(6.,10.,15.),(.1,.5,1.,1.5,2.,3.),(.001,.01,.02,.1)):
+              a0=N*f*alpha(E0,width); a1=N*f*alpha(E1,width)
+              cold=spec(a0)
+              if cold[0]<.95 or cold[2]>.02: continue
+              for x in np.geomspace(1e-10,1.,201):
+                  hot=spec(a0+x*(a1-a0))
+                  if hot[1]>=.5 and hot[2]<=.02:
+                      rows.append(dict(N=N,f=f,cold_eV=E0,active_eV=E1,width_eV=width,fraction=float(x),redistributed_strength_per_site=float(x*f),redistributed_strength_m2=float(N*f*x),cold_min_T=cold[0],hot_min_R=hot[1],max_A=max(cold[2],hot[2]),independent_population_ratio_10um=float(x*N*math.pi*1e-10/100)))
+                      break
+          summary=dict(configurations=648,conditional_passes=len(rows),best=min(rows,key=lambda r:r['redistributed_strength_m2'],default=None),smallest_fraction=min(rows,key=lambda r:r['fraction'],default=None),qualified=0)
+          print('GS_V288',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Fixed transition energies, positive Lorentz oscillators and conserved total oscillator strength. Sampled transfer fractions, not exact minima. Independent cold and hot spectra, no simultaneous probe selectivity or microscopic redistribution mechanism. Population ratio assumes each excitation redistributes at most one site full oscillator budget; not a universal bound. No material qualification.'),open('results/redistribution.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v288-oscillator-redistribution
+          path: results/
+  multioscillator_inverse:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/multi.log
+          import numpy as np
+          from scipy.optimize import minimize
+          import itertools,json
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          energies=np.array([.1,.5,1.,1.5,2.,2.5,3.,4.])
+          def kernel(wl,E,width):
+              w=2*np.pi*c/(wl*1e-9)
+              return (w[:,None]/c)*1e20*e*e/(me*eps)/((np.asarray(E)[None,:]*e/hb)**2-w[:,None]**2-1j*width*e/hb*w[:,None])
+          def spec(z):
+              t=2/(2-1j*z); T=abs(t)**2; R=abs(t-1)**2; A=1-T-R
+              return T,R,A
+          rows=[]; attempted=0; cold_eligible=0
+          for budget,E0,width in itertools.product((1.,5.2,10.,40.,160.),(6.,10.,15.),(.001,.01,.02)):
+              attempted+=1
+              wl=np.arange(400.,701.,2.)
+              base=kernel(wl,[E0],width)[:,0]; D=kernel(wl,energies,width)-base[:,None]
+              cold=spec(budget*base)
+              if min(cold[0])<.95 or max(cold[2])>.02: continue
+              cold_eligible+=1
+              def cons(x):
+                  T,R,A=spec(budget*base+D@x)
+                  return np.r_[budget-x.sum(),R-.5,.02-A]
+              fine=np.arange(400.,700.0001,.1)
+              bf=kernel(fine,[E0],width)[:,0]; df=kernel(fine,energies,width)-bf[:,None]
+              cf=spec(budget*bf)
+              best=None
+              for idx in (0,3,4,5):
+                  x0=np.zeros(len(energies)); x0[idx]=budget*.8
+                  opt=minimize(lambda x:x.sum(),x0,method='SLSQP',bounds=[(0,budget)]*len(x0),constraints=[dict(type='ineq',fun=cons)],options=dict(maxiter=200,ftol=1e-10))
+                  x=opt.x; T,R,A=spec(budget*bf+df@x)
+                  if min(cf[0])>=.95 and max(cf[2])<=.02 and min(R)>=.5-1e-8 and max(A)<=.02+1e-8 and min(A)>=-1e-8 and min(x)>=-1e-10 and x.sum()<=budget+1e-8:
+                      row=dict(budget_m2=budget*1e20,cold_eV=E0,width_eV=width,energies_eV=energies.tolist(),weights_m2=(x*1e20).tolist(),redistributed_m2=float(x.sum()*1e20),fraction=float(x.sum()/budget),cold_min_T=float(min(cf[0])),hot_min_R=float(min(R)),max_A=float(max(max(A),max(cf[2]))),optimizer_success=bool(opt.success))
+                      if best is None or row['redistributed_m2']<best['redistributed_m2']: best=row
+              if best: rows.append(best)
+          summary=dict(configurations=attempted,cold_eligible=cold_eligible,conditional_passes=len(rows),best=min(rows,key=lambda r:r['redistributed_m2'],default=None),qualified=0)
+          print('GS_V289',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Nonconvex local optimization with four initializations, no global optimality guarantee. Positive fixed-energy Lorentz oscillators, conserved budget, independent cold and hot spectra. Fine spectral validation sampled, not continuous. No microscopic mechanism or simultaneous source qualification.'),open('results/multi.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v289-multioscillator
+          path: results/
+  conductivity_bound:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/bound.log
+          import math,itertools,json
+          Z0=376.730313668
+          # z=Z0*sigma, passive Re(z)>=0.
+          # t=2/(2+z), r=-z/(2+z).
+          # Cold T>=t0 implies |z|<=2 sqrt(1/t0-1).
+          # Hot R>=r0 implies |z|>=2 sqrt(r0/(1-r0)).
+          # Triangle inequality gives sharp pointwise distance, attained
+          # by lossless same-sign imaginary conductivities.
+          rows=[]
+          for T,R,wl in itertools.product((.95,.98,.99),(.1,.25,.5,.75,.9),range(400,701,10)):
+              cold=2*math.sqrt(1/T-1)
+              hot=2*math.sqrt(R/(1-R))
+              delta=max(0,hot-cold)
+              zc=1j*cold; zh=1j*max(hot,cold)
+              tc=abs(2/(2+zc))**2; rh=abs(zh/(2+zh))**2
+              assert tc>=T-1e-12 and rh>=R-1e-12
+              assert abs(abs(zh-zc)-delta)<1e-12
+              rows.append(dict(T_target=T,R_target=R,wavelength_nm=wl,cold_max_normalized_sigma=cold,hot_min_normalized_sigma=hot,min_delta_sigma_S=delta/Z0,min_delta_sheet_chi_m=delta*wl*1e-9/(2*math.pi),witness_cold_T=tc,witness_hot_R=rh))
+          summary=dict(count=len(rows),reference=[r for r in rows if r['T_target']==.95 and r['R_target']==.5 and r['wavelength_nm']==550][0],qualified=0)
+          print('GS_V290',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Sharp pointwise bound for passive scalar electric sheet in vacuum at normal incidence only. Lossless witness at each frequency is not necessarily causal broadband realizable. No magnetic response, multilayers, substrate, angle or simultaneous source selectivity. No microscopic material qualification.'),open('results/bound.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v290-conductivity-bound
+          path: results/
+  causal_budget:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/causal.log
+          import numpy as np
+          from scipy.optimize import linprog
+          import itertools,json
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          energies=np.array([.1,.25,.5,1.,1.5,2.,2.5,3.,3.5,4.,5.,6.,8.,10.,15.,20.])
+          def kernel(wl,width):
+              w=2*np.pi*c/(wl*1e-9)
+              return -1j*w[:,None]/c*1e20*e*e/(me*eps)/((energies[None,:]*e/hb)**2-w[:,None]**2-1j*width*e/hb*w[:,None])
+          def spec(z):
+              t=2/(2+z); return abs(t)**2,abs(t-1)**2,1-abs(t)**2-abs(t-1)**2
+          rows=[]
+          for width,T0,R0,sign in itertools.product((.001,.01,.02,.1),(.95,.98,.99),(.25,.5,.75),(-1,1)):
+              k=kernel(np.arange(400.,701.,2.),width); m=len(energies)
+              # Sufficient rectangular cold conductivity constraint.
+              # Hot imaginary magnitude chosen to guarantee R even at
+              # maximum permitted real conductivity. A<=Re(z).
+              remax=.02
+              cold_im=np.sqrt(max(0,4/T0-(2+remax)**2))
+              hot_im=np.sqrt(R0*(2+remax)**2/(1-R0))
+              zero=np.zeros_like(k.real)
+              A=np.vstack([np.c_[k.real,zero],np.c_[k.imag,zero],np.c_[-k.imag,zero],np.c_[zero,k.real],np.c_[zero,-sign*k.imag]])
+              b=np.concatenate([np.full(len(k),remax),np.full(len(k),cold_im),np.full(len(k),cold_im),np.full(len(k),remax),np.full(len(k),-hot_im)])
+              res=linprog(np.r_[np.ones(m),np.zeros(m)],A_ub=A,b_ub=b,A_eq=np.r_[np.ones(m),-np.ones(m)][None,:],b_eq=[0],bounds=(0,None),method='highs')
+              row=dict(width_eV=width,T_target=T0,R_target=R0,sign=sign,lp_success=bool(res.success),status=int(res.status),fine_pass=False)
+              if res.success:
+                  kf=kernel(np.arange(400.,700.0001,.1),width)
+                  xc,xh=res.x[:m],res.x[m:]
+                  tc,rc,ac=spec(kf@xc); th,rh,ah=spec(kf@xh)
+                  row.update(budget_m2=float(xc.sum()*1e20),redistributed_m2=float(np.maximum(xh-xc,0).sum()*1e20),cold_weights_m2=(xc*1e20).tolist(),hot_weights_m2=(xh*1e20).tolist(),cold_min_T=float(min(tc)),hot_min_R=float(min(rh)),max_A=float(max(max(ac),max(ah))),fine_pass=bool(min(tc)>=T0-1e-8 and min(rh)>=R0-1e-8 and max(max(ac),max(ah))<=.02+1e-8))
+              rows.append(row)
+          valid=[r for r in rows if r['fine_pass']]
+          summary=dict(count=len(rows),lp_feasible=sum(r['lp_success'] for r in rows),fine_passes=len(valid),reference_best=min((r for r in valid if r['T_target']==.95 and r['R_target']==.5),key=lambda r:r['budget_m2'],default=None),qualified=0)
+          print('GS_V291',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,energies_eV=energies.tolist(),rows=rows,limitations='Global LP optimum only for finite positive Lorentz basis and sufficient rectangular conductivity constraints on sampled grid. Not a universal lower bound on physical oscillator budget. Equal total strength cold/hot; no microscopic mechanism, simultaneous source selectivity or temperature robustness. Fine grid not continuous proof.'),open('results/causal.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v291-causal-budget
+          path: results/
+  atomic_budget:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/atomic-budget.log
+          import math,itertools,json
+          # V29.1 conservative LP reference and V28.9 local reference.
+          targets={'causal_lp':2.9717046825379383e21,'local_inverse':5.615275669869559e20}
+          rows=[]
+          for (model,F),a,z,u,L in itertools.product(targets.items(),(.2,.3,.5,1.),(1,4,8,16),(.01,.1,.5,1.),(10e-6,100e-6,1e-3)):
+              # Simple cubic equivalent density, not an actual crystal.
+              density=(a*1e-9)**-3
+              available=density*z*u
+              t=F/available
+              layers=math.ceil(t/(a*1e-9))
+              actual=layers*a*1e-9
+              area=math.pi*L*L
+              # Independent excitation can redistribute at most z*u
+              # assigned oscillator units per site, by assumption.
+              sites=F*area/(z*u)
+              rows.append(dict(model=model,target_m2=F,pitch_nm=a,electrons_per_site=z,available_fraction=u,domain_radius_m=L,site_density_m3=density,required_thickness_m=t,integer_layers=layers,packed_thickness_m=actual,thin_proxy=actual<=20e-9,independent_sites_required=sites,sites_per_100_excitations=sites/100,qualified=False))
+          summary=dict(count=len(rows),thin_proxy_count=sum(r['thin_proxy'] for r in rows),by_model={m:dict(count=sum(r['model']==m for r in rows),thin=sum(r['model']==m and r['thin_proxy'] for r in rows),best=min((r for r in rows if r['model']==m),key=lambda r:r['packed_thickness_m'])) for m in targets},qualified=0)
+          print('GS_V292',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Optimistic TRK electron budget in simple cubic equivalent packing, not actual crystal or element. Available fraction assumed, no band structure or transition matrix elements. 20 nm thin-sheet proxy, not Maxwell validation. Local inverse target is redistributed strength only, not total budget. Independent excitation assumption is not universal. No material qualification.'),open('results/atomic-budget.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v292-atomic-budget
+          path: results/
+  finite_film:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/film.log
+          import numpy as np
+          import itertools,json
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          wl=np.arange(400.,700.0001,.5)*1e-9; w=2*np.pi*c/wl
+          models={'causal':(.01,[(.25,1.4003898035024791e20),(10.,2.8316657021876904e21)],[(2.,2.439691491300289e16),(2.5,1.933400837925973e16),(4.,8.516499505810048e20),(5.,2.1200110010336414e21)]),'local':(.02,[(10.,1e21)],[(10.,1e21-5.615275669869559e20),(2.,5.615275669869559e20)])}
+          def chi(osc,width):
+              return sum(F*e*e/(me*eps)/((E*e/hb)**2-w*w-1j*width*e/hb*w) for E,F in osc)
+          def film(ch,d,ns,angle,pol):
+              q=np.sin(np.deg2rad(angle)); kz0=np.sqrt(1-q*q); kzs=np.sqrt(ns*ns-q*q)
+              ef=1+ch/d; kzf=np.sqrt(ef-q*q+0j)
+              if pol=='TE': y0,ys,yf=kz0,kzs,kzf
+              else: y0,ys,yf=1/kz0,ns*ns/kzs,ef/kzf
+              r01=(y0-yf)/(y0+yf); r12=(yf-ys)/(yf+ys)
+              p=np.exp(1j*w/c*kzf*d); den=1+r01*r12*p*p
+              r=(r01+r12*p*p)/den
+              t=(2*y0/(y0+yf))*(2*yf/(yf+ys))*p/den
+              R=abs(r)**2; T=ys/y0*abs(t)**2; A=1-R-T
+              assert min(A)>-1e-8
+              return T,R,A
+          rows=[]
+          for (name,(width,cold,hot)),d,ns,angle,pol in itertools.product(models.items(),(.4,1.6,5.,10.,20.,50.,100.),(1.,1.5),(0,15,30,45,60,75),('TE','TM')):
+              tc,rc,ac=film(chi(cold,width),d*1e-9,ns,angle,pol)
+              th,rh,ah=film(chi(hot,width),d*1e-9,ns,angle,pol)
+              baseline=film(np.zeros_like(w),d*1e-9,ns,angle,pol)[0]
+              rel=float(min(tc/baseline)); R=float(min(rh)); A=float(max(max(ac),max(ah)))
+              rows.append(dict(model=name,thickness_nm=d,substrate_index=ns,angle_deg=angle,polarization=pol,cold_min_absolute_T=float(min(tc)),cold_min_relative_T=rel,hot_min_R=R,max_A=A,proxy=bool(rel>=.95 and R>=.5 and A<=.02)))
+          groups=[]
+          for name,d,ns in itertools.product(models,(.4,1.6,5.,10.,20.,50.,100.),(1.,1.5)):
+              subset=[r for r in rows if (r['model'],r['thickness_nm'],r['substrate_index'])==(name,d,ns)]
+              groups.append(dict(model=name,thickness_nm=d,substrate_index=ns,passes=sum(r['proxy'] for r in subset),all_angles=all(r['proxy'] for r in subset),min_relative_T=min(r['cold_min_relative_T'] for r in subset),min_R=min(r['hot_min_R'] for r in subset),max_A=max(r['max_A'] for r in subset)))
+          summary=dict(count=len(rows),proxy_passes=sum(r['proxy'] for r in rows),all_angle_passes=sum(g['all_angles'] for g in groups),best_group=max(groups,key=lambda g:(g['passes'],g['min_R'])),qualified=0)
+          print('GS_V293',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,groups=groups,limitations='Isotropic homogeneous Lorentz film in vacuum on lossless semi-infinite substrate; fixed sheet oscillator budget divided by thickness. No rear glass interface, microscopic packing consistency, simultaneous illumination, nonlinear response or temperature. Relative transmission versus bare interface, absolute reflection. Sampled wavelengths and angles only. No material qualification.'),open('results/film.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v293-finite-film
+          path: results/
+  uniaxial_film:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/tensor.log
+          import numpy as np
+          import itertools,json
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          w=2*np.pi*c/(np.arange(400.,700.0001,.5)*1e-9)
+          cold=[(.25,1.4003898035024791e20),(10.,2.8316657021876904e21)]
+          hot=[(2.,2.439691491300289e16),(2.5,1.933400837925973e16),(4.,8.516499505810048e20),(5.,2.1200110010336414e21)]
+          def chi(osc):
+              return sum(F*e*e/(me*eps)/((E*e/hb)**2-w*w-1j*.01*e/hb*w) for E,F in osc)
+          def film(ch,d,ns,angle,pol,s):
+              q=np.sin(np.deg2rad(angle)); k0=np.sqrt(1-q*q); ks=np.sqrt(ns*ns-q*q)
+              ep=1+s*ch/d; ez=1+(3-2*s)*ch/d
+              if pol=='TE':
+                  k=np.sqrt(ep-q*q+0j); y0,ys,y=k0,ks,k
+              else:
+                  k=np.sqrt(ep*(1-q*q/ez)+0j)
+                  k=np.where(k.imag<0,-k,k)
+                  y0,ys,y=1/k0,ns*ns/ks,ep/k
+              r01=(y0-y)/(y0+y); r12=(y-ys)/(y+ys)
+              p=np.exp(1j*w/c*k*d); den=1+r01*r12*p*p
+              r=(r01+r12*p*p)/den
+              t=4*y0*y*p/((y0+y)*(y+ys)*den)
+              R=abs(r)**2; T=ys/y0*abs(t)**2; A=1-R-T
+              assert min(A)>-1e-7
+              return T,R,A
+          rows=[]
+          for d,ns,s in itertools.product((1.6,5.,10.,20.,50.,100.),(1.,1.5),(.1,.25,.5,.75,1.,1.25,1.5)):
+              cases=[]
+              for angle,pol in itertools.product((0,15,30,45,60,75),('TE','TM')):
+                  tc,rc,ac=film(chi(cold),d*1e-9,ns,angle,pol,s)
+                  th,rh,ah=film(chi(hot),d*1e-9,ns,angle,pol,s)
+                  base=film(np.zeros_like(w),d*1e-9,ns,angle,pol,1.)[0]
+                  T=float(min(tc/base)); R=float(min(rh)); A=float(max(max(ac),max(ah)))
+                  cases.append(dict(angle=angle,pol=pol,T=T,R=R,A=A,proxy=T>=.95 and R>=.5 and A<=.02))
+              rows.append(dict(thickness_nm=d,substrate_index=ns,inplane_scale=s,outofplane_scale=3-2*s,passes=sum(x['proxy'] for x in cases),min_T=min(x['T'] for x in cases),min_R=min(x['R'] for x in cases),max_A=max(x['A'] for x in cases),cases=cases))
+          summary=dict(architectures=len(rows),count=12*len(rows),proxy_passes=sum(r['passes'] for r in rows),all_angle_passes=sum(r['passes']==12 for r in rows),best=max(rows,key=lambda r:(r['passes'],r['min_R'])),qualified=0)
+          print('GS_V294',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Uniaxial homogeneous film with optic axis normal to interface; fixed trace oscillator budget, same anisotropy cold and hot, semi-infinite lossless substrate. Tensor scaling is hypothetical, not a derived crystal response. No microscopic nonlinear mechanism, simultaneous sources, or packing qualification. Sampled angles and wavelengths.'),open('results/tensor.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v294-uniaxial-film
+          path: results/
+  independent_tensor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/tensor.log
+          import numpy as np
+          import itertools,json
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          w=2*np.pi*c/(np.arange(400.,700.0001,.5)*1e-9)
+          cold=[(.25,1.4003898035024791e20),(10.,2.8316657021876904e21)]
+          hot=[(2.,2.439691491300289e16),(2.5,1.933400837925973e16),(4.,8.516499505810048e20),(5.,2.1200110010336414e21)]
+          def chi(osc):
+              return sum(F*e*e/(me*eps)/((E*e/hb)**2-w*w-1j*.01*e/hb*w) for E,F in osc)
+          def film(ch,d,ns,angle,pol,s):
+              q=np.sin(np.deg2rad(angle)); k0=np.sqrt(1-q*q); ks=np.sqrt(ns*ns-q*q)
+              ep=1+s*ch/d; ez=1+(3-2*s)*ch/d
+              if pol=='TE':
+                  k=np.sqrt(ep-q*q+0j); y0,ys,y=k0,ks,k
+              else:
+                  k=np.sqrt(ep*(1-q*q/ez)+0j)
+                  k=np.where(k.imag<0,-k,k)
+                  y0,ys,y=1/k0,ns*ns/ks,ep/k
+              r01=(y0-y)/(y0+y); r12=(y-ys)/(y+ys)
+              p=np.exp(1j*w/c*k*d); den=1+r01*r12*p*p
+              r=(r01+r12*p*p)/den
+              t=4*y0*y*p/((y0+y)*(y+ys)*den)
+              R=abs(r)**2; T=ys/y0*abs(t)**2; A=1-R-T
+              assert min(A)>-1e-7
+              return T,R,A
+          rows=[]
+          for d,ns,sc,sh in itertools.product((1.6,5.,10.,20.,50.,100.),(1.,1.5),(.1,.25,.5,.75,1.,1.25,1.5),(.1,.25,.5,.75,1.,1.25,1.5)):
+              cases=[]
+              for angle,pol in itertools.product((0,15,30,45,60,75),('TE','TM')):
+                  tc,rc,ac=film(chi(cold),d*1e-9,ns,angle,pol,sc)
+                  th,rh,ah=film(chi(hot),d*1e-9,ns,angle,pol,sh)
+                  base=film(np.zeros_like(w),d*1e-9,ns,angle,pol,1.)[0]
+                  T=float(min(tc/base)); R=float(min(rh)); A=float(max(max(ac),max(ah)))
+                  cases.append(dict(angle=angle,pol=pol,T=T,R=R,A=A,proxy=T>=.95 and R>=.5 and A<=.02))
+              rows.append(dict(thickness_nm=d,substrate_index=ns,cold_inplane_scale=sc,cold_outofplane_scale=3-2*sc,hot_inplane_scale=sh,hot_outofplane_scale=3-2*sh,passes=sum(x['proxy'] for x in cases),min_T=min(x['T'] for x in cases),min_R=min(x['R'] for x in cases),max_A=max(x['A'] for x in cases),cases=cases))
+          summary=dict(architectures=len(rows),count=12*len(rows),proxy_passes=sum(r['passes'] for r in rows),all_angle_passes=sum(r['passes']==12 for r in rows),best=max(rows,key=lambda r:(r['passes'],r['min_R'])),qualified=0)
+          print('GS_V295',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Uniaxial homogeneous film with optic axis normal to interface; fixed trace oscillator budget, independent anisotropy cold and hot; trace conservation only, not directional TRK conservation; may require additional unmodeled transitions, semi-infinite lossless substrate. Tensor scaling is hypothetical, not a derived crystal response. No microscopic nonlinear mechanism, simultaneous sources, or packing qualification. Sampled angles and wavelengths.'),open('results/tensor.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v295-independent-tensor
+          path: results/
+  angular_bound:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/angular.log
+          import math,itertools,json
+          Z=376.730313668
+          rows=[]
+          for ns,angle,pol,T,R in itertools.product((1.,1.5),(0,15,30,45,60,75),('TE','TM'),(.95,.98,.99),(.25,.5,.75)):
+              q=math.sin(math.radians(angle)); k0=math.sqrt(1-q*q); ks=math.sqrt(ns*ns-q*q)
+              y0,ys=(k0,ks) if pol=='TE' else (1/k0,ns*ns/ks)
+              S=y0+ys; D=y0-ys
+              # Passive z=Z*sigma. Relative T=S^2/|S+z|^2.
+              # R>=R0 defines exterior of circle centered on real axis.
+              # Cold disk centered -S, radius S/sqrt(T), clipped Re(z)>=0.
+              # Hot exterior circle center h=(D+R*S)/(1-R).
+              h=(D+R*S)/(1-R)
+              radius=2*y0*math.sqrt(R)/(1-R)
+              # Maximum distance from hot center within cold passive cap.
+              # Squared distance on cold disk boundary is affine in Re(z).
+              xmax=S*(1/math.sqrt(T)-1)
+              x=0. if S+h>=0 else xmax
+              y=math.sqrt(max(0,S*S/T-(S+x)**2))
+              far=abs(complex(x-h,y))
+              lower=max(0,radius-far)/Z
+              # Pure imaginary witness, no absorption; not necessarily sharp
+              # for substrate mismatch. Common scalar sheet needs max over angles.
+              cold=S*math.sqrt(1/T-1)
+              hot=math.sqrt(max(0,(R*S*S-D*D)/(1-R)))
+              zc=1j*cold; zh=1j*max(cold,hot)
+              assert S*S/abs(S+zc)**2>=T-1e-12
+              assert abs((D-zh)/(S+zh))**2>=R-1e-12
+              rows.append(dict(substrate=ns,angle=angle,pol=pol,T=T,R=R,lower_delta_S=lower,lossless_cold_max_S=cold/Z,lossless_hot_min_S=hot/Z,lossless_witness_delta_S=abs(zh-zc)/Z))
+          groups=[]
+          for ns,T,R in itertools.product((1.,1.5),(.95,.98,.99),(.25,.5,.75)):
+              a=[r for r in rows if (r['substrate'],r['T'],r['R'])==(ns,T,R)]
+              cold=min(r['lossless_cold_max_S'] for r in a); hot=max(r['lossless_hot_min_S'] for r in a)
+              groups.append(dict(substrate=ns,T=T,R=R,common_lossless_cold_max_S=cold,common_lossless_hot_min_S=hot,common_lossless_delta_S=max(0,hot-cold),pointwise_lower_S=max(r['lower_delta_S'] for r in a)))
+          summary=dict(count=len(rows),reference=[g for g in groups if g['T']==.95 and g['R']==.5],qualified=0)
+          print('GS_V296',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,groups=groups,limitations='Scalar tangential electric sheet, lossless semi-infinite substrate, relative cold transmission and absolute hot reflection. Passive distance lower bound ignores absorption cap; lossless common witness is exact within purely imaginary scalar response at a single frequency. No causal broadband realization, normal polarization, magnetic response or simultaneous illumination.'),open('results/angular.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v296-angular-bound
+          path: results/
+  angular_causal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/angular-causal.log
+          import numpy as np
+          from scipy.optimize import linprog
+          import itertools,json
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          energies=np.array([.1,.25,.5,1.,1.5,2.,2.5,3.,3.5,4.,5.,6.,8.,10.,15.,20.,30.,50.])
+          def kernel(wl,width):
+              w=2*np.pi*c/(wl*1e-9)
+              return -1j*w[:,None]/c*1e20*e*e/(me*eps)/((energies[None,:]*e/hb)**2-w[:,None]**2-1j*width*e/hb*w[:,None])
+          def adm(ns,angle,pol):
+              q=np.sin(np.deg2rad(angle)); a=np.sqrt(1-q*q); b=np.sqrt(ns*ns-q*q)
+              return (a,b) if pol=='TE' else (1/a,ns*ns/b)
+          rows=[]
+          for ns,amax,width,sign in itertools.product((1.,1.5),(30,45,60,75),(.001,.01,.02,.1),(-1,1)):
+              angles=list(itertools.product(range(0,amax+1,15),('TE','TM')))
+              admittances=[adm(ns,a,p) for a,p in angles]
+              # Conservative sufficient constraints, normalized z=Z0*sigma.
+              # A=4*y0*Re(z)/|S+z|^2 <= Re(z)/ys for passive z.
+              remax=min(.02*ys for y0,ys in admittances)
+              cold=min(np.sqrt(max(0,(y0+ys)**2/.95-(y0+ys+remax)**2)) for y0,ys in admittances)
+              hot=max(y0+ys+remax for y0,ys in admittances)
+              k=kernel(np.arange(400.,701.,2.),width); m=len(energies); zero=np.zeros_like(k.real)
+              A=np.vstack([np.c_[k.real,zero],np.c_[k.imag,zero],np.c_[-k.imag,zero],np.c_[zero,k.real],np.c_[zero,-sign*k.imag]])
+              b=np.concatenate([np.full(len(k),remax),np.full(len(k),cold),np.full(len(k),cold),np.full(len(k),remax),np.full(len(k),-hot)])
+              res=linprog(np.r_[np.ones(m),np.zeros(m)],A_ub=A,b_ub=b,A_eq=np.r_[np.ones(m),-np.ones(m)][None,:],b_eq=[0],bounds=(0,None),method='highs')
+              row=dict(substrate=ns,max_angle=amax,width_eV=width,sign=sign,status=int(res.status),lp_success=bool(res.success),fine_pass=False)
+              if res.success:
+                  kf=kernel(np.arange(400.,700.0001,.1),width); xc,xh=res.x[:m],res.x[m:]; zc,zh=kf@xc,kf@xh
+                  Ts=[]; Rs=[]; As=[]
+                  for y0,ys in admittances:
+                      S=y0+ys; D=y0-ys
+                      Ts.append(float(min(S*S/abs(S+zc)**2)))
+                      Rs.append(float(min(abs((D-zh)/(S+zh))**2)))
+                      As.extend(float(max(4*y0*z.real/abs(S+z)**2)) for z in (zc,zh))
+                  row.update(budget_m2=float(xc.sum()*1e20),redistributed_m2=float(np.maximum(xh-xc,0).sum()*1e20),cold_weights_m2=(xc*1e20).tolist(),hot_weights_m2=(xh*1e20).tolist(),min_relative_T=min(Ts),min_R=min(Rs),max_A=max(As),fine_pass=bool(min(Ts)>=.95-1e-8 and min(Rs)>=.5-1e-8 and max(As)<=.02+1e-8))
+              rows.append(row)
+          valid=[r for r in rows if r['fine_pass']]
+          summary=dict(count=len(rows),lp_feasible=sum(r['lp_success'] for r in rows),fine_passes=len(valid),best_glass_75=min((r for r in valid if r['substrate']==1.5 and r['max_angle']==75),key=lambda r:r['budget_m2'],default=None),qualified=0)
+          print('GS_V297',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,energies_eV=energies.tolist(),rows=rows,limitations='Conservative sufficient LP constraints, finite Lorentz basis, scalar tangential sheet, semi-infinite substrate. Infeasibility is not a universal impossibility result. No microscopic mechanism, simultaneous illumination or packing validation. Sampled angles and wavelengths.'),open('results/angular-causal.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v297-angular-causal
+          path: results/
+  electric_magnetic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/em.log
+          import numpy as np
+          import itertools,json
+          # GSTC normalized tangential electric admittance z and magnetic impedance m.
+          # y0(1-r)-ys*t=z*(1+r+t)/2
+          # 1+r-t=m*(y0*(1-r)+ys*t)/2
+          def scatter(y0,ys,z,m):
+              mat=np.array([[y0+z/2,ys+z/2],[1+m*y0/2,-1-m*ys/2]],complex)
+              rhs=np.array([y0-z/2,-1+m*y0/2],complex)
+              r,t=np.linalg.solve(mat,rhs)
+              R=abs(r)**2; T=ys/y0*abs(t)**2
+              return T,R,1-T-R
+          rows=[]
+          for ns in (1.,1.5):
+              adm=[]
+              for a,p in itertools.product(range(0,76,15),('TE','TM')):
+                  q=np.sin(np.deg2rad(a)); k0=np.sqrt(1-q*q); ks=np.sqrt(ns*ns-q*q)
+                  y0,ys=(k0,ks) if p=='TE' else (1/k0,ns*ns/ks)
+                  adm.append((a,p,y0,ys))
+              vals=np.r_[0.,np.geomspace(.01,30,30)]
+              for x,b in itertools.product(vals, np.r_[-vals[:0:-1],vals]):
+                  # cold sheet absent; hot purely reactive. Both signs of relative phase.
+                  cases=[]
+                  for a,p,y0,ys in adm:
+                      T,R,A=scatter(y0,ys,1j*x,1j*b)
+                      assert abs(A)<1e-9
+                      tc,rc,ac=scatter(y0,ys,0j,0j)
+                      assert abs(tc-4*y0*ys/(y0+ys)**2)<1e-10
+                      cases.append(dict(angle=a,pol=p,R=float(R)))
+                  rows.append(dict(substrate=ns,electric_normalized=float(x),magnetic_normalized=float(b),min_R=min(v['R'] for v in cases),max_R=max(v['R'] for v in cases),norm=float(np.hypot(x,b)),proxy=all(v['R']>=.5 for v in cases),cases=cases))
+          summary=dict(count=len(rows),by_substrate={str(ns):{kind:min((r for r in rows if r['substrate']==ns and r['proxy'] and (kind=='combined' or r['magnetic_normalized']==0)),key=lambda r:r['norm'],default=None) for kind in ('combined','electric_only')} for ns in (1.,1.5)},qualified=0)
+          print('GS_V298',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Single frequency local scalar tangential GSTC sheet, lossless reactive hot state, absent cold sheet. Norm of normalized electric and magnetic responses is a diagnostic not a physical cost or oscillator budget. No causal broadband dispersion, microscopic mechanism, simultaneous source selectivity, or material qualification.'),open('results/em.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v298-electric-magnetic
+          path: results/
+  causal_em:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/causal-em.log
+          import numpy as np
+          from scipy.optimize import linprog
+          import itertools,json
+          energies=np.array([.1,.25,.5,1.,1.5,2.,2.5,3.,3.5,4.,5.,6.,8.,10.,15.,20.,30.,50.])
+          def kernel(wl,width):
+              E=1239.841984/wl[:,None]
+              return -1j*E/(energies[None,:]**2-E**2-1j*width*E)
+          def scatter(y,s,z,m):
+              a=y+z/2; b=s+z/2; cc=1+m*y/2; d=-1-m*s/2
+              f=y-z/2; g=-1+m*y/2
+              det=a*d-b*cc
+              r=(f*d-b*g)/det; t=(a*g-f*cc)/det
+              R=abs(r)**2; T=s/y*abs(t)**2
+              return T,R,1-T-R
+          rows=[]
+          for width,target,tol in itertools.product((.001,.01,.02,.1),(.83,1.,1.25,1.5),(.05,.1,.2)):
+              k=kernel(np.arange(400.,701.,2.),width); n=len(energies); zero=np.zeros_like(k.real)
+              weights=[]
+              for sign in (1,-1):
+                  # Each channel independently conserves its total oscillator weight.
+                  # Cold near zero; hot approximates opposite reactive signs.
+                  A=np.vstack([np.c_[k.real,zero],np.c_[k.imag,zero],np.c_[-k.imag,zero],np.c_[zero,k.real],np.c_[zero,sign*k.imag],np.c_[zero,-sign*k.imag]])
+                  b=np.concatenate([np.full(len(k),.002),np.full(len(k),.02),np.full(len(k),.02),np.full(len(k),.002),np.full(len(k),target*(1+tol)),np.full(len(k),-target*(1-tol))])
+                  res=linprog(np.r_[np.ones(n),np.zeros(n)],A_ub=A,b_ub=b,A_eq=np.r_[np.ones(n),-np.ones(n)][None,:],b_eq=[0],bounds=(0,None),method='highs')
+                  weights.append(res.x if res.success else None)
+              row=dict(width_eV=width,target=target,tolerance=tol,lp_feasible=all(x is not None for x in weights),fine_pass=False)
+              if row['lp_feasible']:
+                  kf=kernel(np.arange(400.,700.0001,.1),width)
+                  zc,zh=kf@weights[0][:n],kf@weights[0][n:]
+                  mc,mh=kf@weights[1][:n],kf@weights[1][n:]
+                  for ns in (1.,1.5):
+                      ts=[];rs=[];aa=[]
+                      for angle,pol in itertools.product(range(0,76,15),('TE','TM')):
+                          q=np.sin(np.deg2rad(angle)); a=np.sqrt(1-q*q); b=np.sqrt(ns*ns-q*q)
+                          y,s=(a,b) if pol=='TE' else (1/a,ns*ns/b)
+                          tc,rc,ac=scatter(y,s,zc,mc); th,rh,ah=scatter(y,s,zh,mh)
+                          assert min(ac)>-1e-8 and min(ah)>-1e-8
+                          ts.append(float(min(tc/(4*y*s/(y+s)**2))));rs.append(float(min(rh)));aa.append(float(max(max(ac),max(ah))))
+                      row[str(ns)]=dict(min_T=min(ts),min_R=min(rs),max_A=max(aa),proxy=min(ts)>=.95 and min(rs)>=.5 and max(aa)<=.02)
+                  row.update(electric_budget=float(sum(weights[0][:n])),magnetic_budget=float(sum(weights[1][:n])),weights=[x.tolist() for x in weights],fine_pass=row['1.5']['proxy'])
+              rows.append(row)
+          valid=[r for r in rows if r['fine_pass']]
+          summary=dict(count=len(rows),lp_feasible=sum(r['lp_feasible'] for r in rows),glass_passes=len(valid),best=min(valid,key=lambda r:r['electric_budget']+r['magnetic_budget'],default=None),qualified=0)
+          print('GS_V299',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,energies_eV=energies.tolist(),limitations='Independent positive Lorentz electric and magnetic normalized response channels, conserved weights per channel. Flat response target is sufficient not necessary. Magnetic oscillator budget has no established microscopic conversion. No simultaneous illumination or intrinsic nonlinear mechanism. Sampled frequencies and angles only.'),open('results/causal-em.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v299-causal-em
+          path: results/
+  direct_em:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/direct-em.log
+          import numpy as np
+          from scipy.optimize import minimize
+          import itertools,json
+          energies=np.array([.1,.5,1.,1.5,3.5,4.,6.,10.,20.,50.])
+          n=len(energies)
+          def kernel(wl,width):
+              E=1239.841984/np.asarray(wl)[:,None]
+              return -1j*E/(energies[None,:]**2-E**2-1j*width*E)
+          q=np.sin(np.deg2rad(np.arange(0,76,15)))
+          a=np.sqrt(1-q*q); b=np.sqrt(2.25-q*q)
+          y=np.r_[a,1/a][:,None]; s=np.r_[b,2.25/b][:,None]
+          base=4*y*s/(y+s)**2
+          def scatter(z,m):
+              aa=y+z/2; bb=s+z/2; cc=1+m*y/2; dd=-1-m*s/2
+              f=y-z/2; g=-1+m*y/2; det=aa*dd-bb*cc
+              r=(f*dd-bb*g)/det; t=(aa*g-f*cc)/det
+              R=abs(r)**2; T=s/y*abs(t)**2
+              return T,R,1-T-R
+          def metrics(x,k):
+              zc,zh,mc,mh=(k@v for v in x.reshape(4,n))
+              tc,rc,ac=scatter(zc,mc); th,rh,ah=scatter(zh,mh)
+              return tc/base,rh,ac,ah
+          def constraints(x,k):
+              t,r,ac,ah=metrics(x,k)
+              return np.r_[(t-.95).ravel(),(r-.5).ravel(),(.02-ac).ravel(),(.02-ah).ravel()]
+          eq=np.zeros((2,4*n));eq[0,:n]=1;eq[0,n:2*n]=-1;eq[1,2*n:3*n]=1;eq[1,3*n:]=-1
+          rows=[]
+          for width,budget in itertools.product((.001,.01,.02),(10.,100.,1000.)):
+              k=kernel(np.arange(400.,701.,10.),width)
+              def loss(x):
+                  v=np.minimum(constraints(x,k),0)
+                  return float(np.mean(v*v)+1e-10*np.sum(x*x))
+              candidates=[]
+              for seed in range(3):
+                  rng=np.random.default_rng(seed)
+                  x=np.zeros((4,n))
+                  for i in (0,2):
+                      x[i,-1]=budget/4
+                      x[i+1]=rng.dirichlet(np.ones(n))*budget/4
+                  res=minimize(loss,x.ravel(),method='SLSQP',bounds=[(0,budget)]*(4*n),constraints=[{'type':'eq','fun':lambda x:eq@x},{'type':'ineq','fun':lambda x:budget-np.sum(x.reshape(4,n)[::2])}],options={'maxiter':180,'ftol':1e-12})
+                  v=res.x; t,r,ac,ah=metrics(v,kernel(np.arange(400.,700.0001,.2),width))
+                  T=float(t.min()); R=float(r.min()); A=float(max(ac.max(),ah.max()))
+                  conserved=bool(np.max(abs(eq@v))<1e-6 and v.reshape(4,n)[::2].sum()<=budget+1e-6 and min(v)>=-1e-8)
+                  violation=max(0,.95-T,.5-R,A-.02)
+                  candidates.append(dict(seed=seed,optimizer_success=bool(res.success),conserved=conserved,min_T=T,min_R=R,max_A=A,violation=violation,proxy=bool(conserved and violation<=1e-7),weights=v.tolist()))
+              rows.append(dict(width_eV=width,budget_cap=budget,best=min(candidates,key=lambda v:(not v['conserved'],v['violation'])),starts=candidates))
+          summary=dict(count=len(rows),starts=3*len(rows),proxy_passes=sum(r['best']['proxy'] for r in rows),best=min(rows,key=lambda r:(not r['best']['conserved'],r['best']['violation'])),qualified=0)
+          print('GS_V300',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,energies_eV=energies.tolist(),limitations='Nonconvex multistart penalty optimization; no global infeasibility certificate. Independent passive Lorentz channels, normalized budget not microscopic magnetic cost. Glass semi-infinite, sampled angles and wavelengths. Separate prescribed optical states, no intrinsic nonlinear mechanism or simultaneous source qualification.'),open('results/direct-em.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v300-direct-em
+          path: results/
+  microscopic_em_budget:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/microscopic-em.log
+          import math,itertools,json
+          e=1.602176634e-19; hb=1.054571817e-34; me=9.1093837e-31; eps=8.8541878128e-12; c=299792458.; mu=1/(eps*c*c); mub=e*hb/(2*me)
+          E=[.1,.5,1.,1.5,3.5,4.,6.,10.,20.,50.]
+          ec=[.021565086568941516]*9+[24.940747987309692]
+          eh=[.7507000345531354,1.3178594394523506,0,0,1.4318302629913975,3.1572136301702853,1.3205694018161616,1.4130069103969292,5.022403511158082,10.721250575891824]
+          mc=[.00843116415434704]*9+[25.008429977473554]
+          mh=[6.586912384349513,.20391052279366628,4.646558618482321,.4761473067460349,1.5500149107191987,1.4171382839497653,6.061658476141282,.6630702448488515,.5850112837463186,2.8938884230857216]
+          # z=-i E W/(E0^2-E^2-i gamma E); W numeric in eV.
+          # electric W=F e^2 hbar/(me eps c e).
+          # magnetic W=2 mu N |moment|^2 E0/(hbar c), E0 numeric eV.
+          factor=me*eps*c/(e*hb)
+          electric_total=sum(ec)*factor
+          electric_moved=sum(max(0,b-a) for a,b in zip(ec,eh))*factor
+          rows=[]
+          for pitch,layers,active,moment in itertools.product((.2,.3,.5,1.),(1,4,16,64),(.01,.1,1.),(1.,10.,100.,1000.)):
+              density=layers/(pitch*1e-9)**2*active
+              # Optimistic independent transition budget: one moment per active site,
+              # sum of squared moments over transitions bounded by moment^2.
+              magnetic_required=max(sum(w*hb*c/(2*mu*en) for w,en in zip(weights,E)) for weights in (mc,mh))
+              required_mub=math.sqrt(magnetic_required/density)/mub
+              rows.append(dict(pitch_nm=pitch,layers=layers,active_fraction=active,moment_budget_mub=moment,thickness_nm=pitch*layers,active_sites_m2=density,electric_oscillators_per_site=electric_total/density,electric_redistributed_per_site=electric_moved/density,magnetic_rms_moment_required_mub=required_mub,proxy=bool(pitch*layers<=20 and electric_total/density<=16 and required_mub<=moment)))
+          summary=dict(count=len(rows),electric_total_m2=electric_total,electric_redistributed_m2=electric_moved,magnetic_squared_moment_per_area_SI=magnetic_required,proxy_passes=sum(r['proxy'] for r in rows),best_thin=min((r for r in rows if r['thickness_nm']<=20),key=lambda r:r['magnetic_rms_moment_required_mub']),qualified=0)
+          print('GS_V301',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Independent localized electric and magnetic dipole oscillator interpretation of normalized GSTC weights; optimistic per-site budgets, no actual composition, collective current modes may obey different constraints. No mechanism for intensity-driven redistribution, no simultaneous source selectivity. Leading V30.0 weights transcribed from CI log.'),open('results/microscopic-em.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v301-microscopic-em
+          path: results/
+  collective_orbital:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/collective-orbital.log
+          import math,itertools,json
+          e=1.602176634e-19; hb=1.054571817e-34; me=9.1093837e-31; c=299792458.; mub=e*hb/(2*me)
+          target=9.208284341024863e-19
+          electric=3.597061731696877e21
+          rows=[]
+          for pitch,layers,radius,velocity,participation in itertools.product((.2,.3,.5),(4,16,64),(1.,2.,5.,10.,20.,40.),(1e4,1e5,1e6),(.01,.1,1.)):
+              a=pitch*1e-9; r=radius*1e-9
+              # Nonoverlapping circular domains; optimistic full volume electron inventory.
+              domains=1/(math.pi*r*r)
+              sites=math.pi*r*r/a**2*layers
+              electrons=sites*participation
+              # All participating electrons coherently contribute their maximal orbital moment.
+              moment=electrons*e*velocity*r/2
+              strength=domains*moment**2
+              # Independent incoherent electron benchmark.
+              incoherent=domains*electrons*(e*velocity*r/2)**2
+              # Required coherence fraction of maximal moment amplitude.
+              fraction=math.sqrt(target/strength)
+              # Phase traversal diagnostic, not a coherence lifetime prediction.
+              traversal=2*math.pi*r/velocity
+              # 1 meV optical linewidth gives T2=2 hbar/Gamma.
+              t2=2*hb/(.001*e)
+              thin=pitch*layers<=20
+              subwave=2*radius<=400/10
+              packing=domains*sites*16>=electric
+              proxy=thin and subwave and packing and fraction<=1 and traversal<=t2
+              rows.append(dict(pitch_nm=pitch,layers=layers,radius_nm=radius,velocity_m_s=velocity,participation=participation,domains_m2=domains,electrons_per_domain=electrons,moment_mub=moment/mub,coherent_strength_ratio=strength/target,incoherent_strength_ratio=incoherent/target,required_coherent_amplitude_fraction=fraction,traversal_s=traversal,T2_s=t2,thin=thin,subwave=subwave,packing=packing,proxy=proxy))
+          eligible=[r for r in rows if r['thin'] and r['subwave'] and r['packing']]
+          passes=[r for r in eligible if r['proxy']]
+          summary=dict(count=len(rows),eligible=len(eligible),proxy_passes=len(passes),best=max(eligible,key=lambda r:r['coherent_strength_ratio']),best_incoherent=max(eligible,key=lambda r:r['incoherent_strength_ratio']),qualified=0)
+          print('GS_V302',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Optimistic classical orbital moment amplitude inventory, not a quantum transition matrix element or magnetic oscillator sum rule. Full disk electron inventory assumed able to circulate at radius; independent domains tile with unit area fraction. Traversal and linewidth comparison is diagnostic only. No frequency-resolved magnetic response, nonlinear redistribution, or simultaneous source selectivity.'),open('results/collective-orbital.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v302-collective-orbital
+          path: results/
+  quantum_orbital:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/quantum-orbital.log
+          import numpy as np
+          import itertools,json
+          e=1.602176634e-19; hb=1.054571817e-34; me=9.1093837e-31; mub=e*hb/(2*me)
+          target=9.208284341024863e-19
+          rows=[]
+          for n,radius,J,disorder,fill in itertools.product((16,32,64,128),(2.,5.,10.,20.),(.1,1.,3.),(0.,.01,.1,1.),(.25,.5)):
+              r=radius*1e-9
+              # One spinless tight-binding ring; Peierls phase derivative at B=0.
+              # Disorder is a deterministic onsite harmonic breaking rotation symmetry.
+              shift=np.roll(np.eye(n),1,axis=0)
+              H=-J*(shift+shift.T)+np.diag(disorder*np.cos(2*np.pi*np.arange(n)/n))
+              moment=1j*J*e*e*np.pi*r*r/(n*hb)*(shift-shift.T)
+              E,U=np.linalg.eigh(H)
+              M=U.conj().T@moment@U
+              occ=int(n*fill)
+              delta=E[None,occ:]-E[:occ,None]
+              strength=abs(M[:occ,occ:])**2
+              # Degenerate transitions excluded from finite frequency inventory.
+              finite=delta>1e-8
+              visible=(delta>=1.7712)&(delta<=3.0997)
+              low=(delta>=.05)&(delta<=1.5)
+              domains=1/(np.pi*r*r)
+              # Optimistic independent concentric ring stack, 64 layers.
+              density=domains*64
+              total=float(strength[finite].sum()*density)
+              vis=float(strength[visible].sum()*density)
+              lowval=float(strength[low].sum()*density)
+              rows.append(dict(sites=n,radius_nm=radius,hopping_eV=J,disorder_eV=disorder,filling=fill,site_spacing_nm=2*np.pi*radius/n,total_strength_ratio=total/target,visible_strength_ratio=vis/target,low_energy_strength_ratio=lowval/target,commutator_norm=float(np.linalg.norm(H@moment-moment@H)/(mub*max(J,1e-12))),proxy=bool(total>=target)))
+          clean=[r for r in rows if r['disorder_eV']==0]
+          summary=dict(count=len(rows),proxy_passes=sum(r['proxy'] for r in rows),clean_max_finite_ratio=max(r['total_strength_ratio'] for r in clean),best_total=max(rows,key=lambda r:r['total_strength_ratio']),best_visible=max(rows,key=lambda r:r['visible_strength_ratio']),best_low=max(rows,key=lambda r:r['low_energy_strength_ratio']),qualified=0)
+          print('GS_V303',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Spinless noninteracting single orbital ring, zero-temperature occupation, axial magnetic field coupling, independent 64-layer stack. Axial response is not the tangential GSTC response without reorientation. Integrated squared moment is a necessary inventory diagnostic, not spectral matching. No collective many-body enhancement, electric response, nonlinear mechanism or simultaneous illumination.'),open('results/quantum-orbital.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v303-quantum-orbital
+          path: results/
+  interacting_orbital:
+    runs-on: ubuntu-latest
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/interacting.log
+          import numpy as np
+          import itertools,json,math
+          e=1.602176634e-19; hb=1.054571817e-34
+          target=9.208284341024863e-19
+          rows=[]
+          for n,J,V,mod in itertools.product((6,8,10),(.1,1.,3.),(-2.,0.,2.,5.),(0.,.1,1.)):
+              ne=n//2
+              basis=[sum(1<<i for i in occ) for occ in itertools.combinations(range(n),ne)]
+              index={s:i for i,s in enumerate(basis)}
+              d=len(basis); H=np.zeros((d,d)); K=np.zeros((d,d),complex)
+              for col,s in enumerate(basis):
+                  H[col,col]=sum(V*((s>>i)&1)*((s>>((i+1)%n))&1)+mod*math.cos(2*math.pi*i/n)*((s>>i)&1) for i in range(n))
+                  for i in range(n):
+                      j=(i+1)%n
+                      if (s>>i)&1 and not ((s>>j)&1):
+                          t=s^(1<<i); sign=(-1)**((s&((1<<i)-1)).bit_count()+(t&((1<<j)-1)).bit_count())
+                          row=index[t|(1<<j)]
+                          H[row,col]+=-J*sign; H[col,row]+=-J*sign
+                          K[row,col]+=1j*J*sign; K[col,row]+=-1j*J*sign
+              assert np.allclose(H,H.T) and np.allclose(K,K.conj().T)
+              E,U=np.linalg.eigh(H); M=U.conj().T@K@U
+              ground=np.where(E-E[0]<1e-8)[0]
+              delta=E[None,:]-E[ground,None]
+              strength=abs(M[ground,:])**2/len(ground)
+              for radius in (2.,5.,10.,20.):
+                  r=radius*1e-9
+                  factor=e*e*np.pi*r*r/(n*hb)
+                  density=64/(np.pi*r*r)
+                  ratio=float(strength[delta>1e-8].sum()*factor**2*density/target)
+                  visible=float(strength[(delta>=1.7712)&(delta<=3.0997)].sum()*factor**2*density/target)
+                  rows.append(dict(sites=n,electrons=ne,hopping_eV=J,interaction_eV=V,modulation_eV=mod,radius_nm=radius,hilbert_dimension=d,ground_degeneracy=len(ground),total_ratio=ratio,visible_ratio=visible,proxy=ratio>=1))
+          baseline={(r['sites'],r['hopping_eV'],r['modulation_eV'],r['radius_nm']):r['total_ratio'] for r in rows if r['interaction_eV']==0}
+          for r in rows:
+              b=baseline[r['sites'],r['hopping_eV'],r['modulation_eV'],r['radius_nm']]
+              r['enhancement']=r['total_ratio']/b if b>1e-15 else None
+          summary=dict(count=len(rows),proxy_passes=sum(r['proxy'] for r in rows),best_total=max(rows,key=lambda r:r['total_ratio']),best_visible=max(rows,key=lambda r:r['visible_ratio']),best_noninteracting=max((r for r in rows if r['interaction_eV']==0),key=lambda r:r['total_ratio']),qualified=0)
+          print('GS_V304',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Exact diagonalization of small spinless nearest-neighbor interacting rings at half filling, zero-temperature degenerate ground ensemble, axial Peierls magnetic moment, optimistic 64 independent layers. No extrapolation to macroscopic coherent domains, no spectral matching, no nonlinear optical mechanism or simultaneous illumination.'),open('results/interacting.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v304-interacting-orbital
+          path: results/
+  orbital_scaling:
+    runs-on: ubuntu-latest
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/orbital-scaling.log
+          import numpy as np
+          import itertools,json,math
+          e=1.602176634e-19; hb=1.054571817e-34; kb=8.617333262e-5
+          target=9.208284341024863e-19
+          rows=[]
+          for n,J,V,mod in itertools.product((6,8,10,12),(.1,1.,3.),(-2.,0.,5.),(0.,1.)):
+              ne=n//2
+              basis=[sum(1<<i for i in occ) for occ in itertools.combinations(range(n),ne)]
+              index={s:i for i,s in enumerate(basis)}
+              d=len(basis); H=np.zeros((d,d)); K=np.zeros((d,d),complex)
+              for col,s in enumerate(basis):
+                  H[col,col]=sum(V*((s>>i)&1)*((s>>((i+1)%n))&1)+mod*math.cos(2*math.pi*i/n)*((s>>i)&1) for i in range(n))
+                  for i in range(n):
+                      j=(i+1)%n
+                      if (s>>i)&1 and not ((s>>j)&1):
+                          t=s^(1<<i); sign=(-1)**((s&((1<<i)-1)).bit_count()+(t&((1<<j)-1)).bit_count())
+                          row=index[t|(1<<j)]
+                          H[row,col]+=-J*sign; H[col,row]+=-J*sign
+                          K[row,col]+=1j*J*sign; K[col,row]+=-1j*J*sign
+              E,U=np.linalg.eigh(H); M=U.T@K@U
+              delta=E[None,:]-E[:,None]; strength=abs(M)**2
+              for T,a_nm in itertools.product((253.15,298.15,358.15),(.2,.3,.5)):
+                  p=np.exp(-(E-E[0])/(kb*T)); p/=p.sum()
+                  weighted=np.maximum(p[:,None]-p[None,:],0)*strength
+                  a=a_nm*1e-9; r=a/(2*math.sin(math.pi/n))
+                  layers=int(20/a_nm); density=layers/(math.pi*r*r)
+                  factor=e*e*math.pi*r*r/(n*hb)
+                  total=float(weighted[delta>1e-8].sum()*factor**2*density/target)
+                  visible=float(weighted[(delta>=1.7712)&(delta<=3.0997)].sum()*factor**2*density/target)
+                  # Operator norm triangle bound for any thermal ensemble in this ring.
+                  bound=(n*J*factor)**2*density/target
+                  assert total<=bound*(1+1e-9)
+                  rows.append(dict(sites=n,hopping_eV=J,interaction_eV=V,modulation_eV=mod,temperature_K=T,pitch_nm=a_nm,radius_nm=r*1e9,layers=layers,hilbert_dimension=d,total_ratio=total,visible_ratio=visible,operator_bound_ratio=bound,proxy=total>=1))
+          summary=dict(count=len(rows),proxy_passes=sum(r['proxy'] for r in rows),best_total=max(rows,key=lambda r:r['total_ratio']),best_visible=max(rows,key=lambda r:r['visible_ratio']),max_operator_bound=max(r['operator_bound_ratio'] for r in rows),by_size={str(n):max(r['total_ratio'] for r in rows if r['sites']==n) for n in (6,8,10,12)},qualified=0)
+          print('GS_V305',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Finite spinless nearest-neighbor rings, thermal canonical ensemble, chord spacing fixes radius, optimistic independent axial rings and layer packing. Hopping remains a model parameter, not chemically derived. Operator bound applies only to sampled Hamiltonians, not universal materials. No nonlinear or simultaneous source qualification.'),open('results/orbital-scaling.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v305-orbital-scaling
+          path: results/
+  electric_bilayer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/electric-bilayer.log
+          import numpy as np
+          from scipy.optimize import minimize
+          import itertools,json
+          energies=np.array([.1,.5,1.,1.5,3.5,4.,6.,10.,20.,50.]); n=len(energies)
+          def evaluate(x,wl,d,width):
+              E=1239.841984/wl[:,None]
+              k=-1j*E/(energies**2-E**2-1j*width*E)
+              q=np.sin(np.deg2rad(np.arange(0,76,15)))[:,None]
+              a=np.sqrt(1-q*q); b=np.sqrt(2.25-q*q)
+              y=np.r_[a,1/a]; s=np.r_[b,2.25/b]
+              phase=2*np.pi*d*a/wl; phase=np.r_[phase,phase]
+              # Transfer matrix maps right fields to left, exp(-i omega t).
+              p=np.cos(phase); u=-1j*np.sin(phase)/y; v=-1j*y*np.sin(phase)
+              out=[]
+              for z1,z2 in ((k@x[:n],k@x[2*n:3*n]),(k@x[n:2*n],k@x[3*n:])):
+                  A=p+u*z2; B=u; C=z1*A+v+p*z2; D=z1*u+p
+                  den=y*(A+B*s)+C+D*s
+                  t=2*y/den; r=(y*(A+B*s)-C-D*s)/den
+                  T=s/y*abs(t)**2; R=abs(r)**2
+                  out.append((T,R,1-T-R))
+              return out[0][0]/(4*y*s/(y+s)**2),out[1][1],out[0][2],out[1][2]
+          eq=np.zeros((2,4*n));eq[0,:n]=1;eq[0,n:2*n]=-1;eq[1,2*n:3*n]=1;eq[1,3*n:]=-1
+          rows=[]
+          for d,width,budget in itertools.product((5.,20.,100.),(.001,.02),(10.,100.)):
+              wl=np.arange(400.,701.,10.)
+              def loss(x):
+                  t,r,a,b=evaluate(x,wl,d,width)
+                  v=np.concatenate([(t-.95).ravel(),(r-.5).ravel(),(.02-a).ravel(),(.02-b).ravel()])
+                  return float(np.mean(np.minimum(v,0)**2)+1e-10*np.sum(x*x))
+              starts=[]
+              for seed in range(2):
+                  rng=np.random.default_rng(seed); x=np.zeros((4,n))
+                  for i in (0,2):
+                      x[i,-1]=budget/4; x[i+1]=rng.dirichlet(np.ones(n))*budget/4
+                  res=minimize(loss,x.ravel(),method='SLSQP',bounds=[(0,budget)]*(4*n),constraints=[{'type':'eq','fun':lambda x:eq@x},{'type':'ineq','fun':lambda x:budget-x.reshape(4,n)[::2].sum()}],options={'maxiter':150,'ftol':1e-12})
+                  x=res.x;t,r,a,b=evaluate(x,np.arange(400.,700.0001,.2),d,width)
+                  T=float(t.min());R=float(r.min());A=float(max(a.max(),b.max()))
+                  conserved=bool(max(abs(eq@x))<1e-6 and x.reshape(4,n)[::2].sum()<=budget+1e-6)
+                  violation=max(0,.95-T,.5-R,A-.02)
+                  starts.append(dict(seed=seed,min_T=T,min_R=R,max_A=A,violation=violation,conserved=conserved,proxy=bool(conserved and violation<=1e-7),weights=x.tolist()))
+              rows.append(dict(separation_nm=d,width_eV=width,budget=budget,best=min(starts,key=lambda r:(not r['conserved'],r['violation'])),starts=starts))
+          summary=dict(count=len(rows),proxy_passes=sum(r['best']['proxy'] for r in rows),best=min(rows,key=lambda r:(not r['best']['conserved'],r['best']['violation'])),qualified=0)
+          print('GS_V306',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Two passive electric sheets separated by vacuum on glass, exact planar transfer matrix, independent conserved Lorentz budgets, nonconvex sampled optimization. No intrinsic brightness mechanism or simultaneous illumination. Separation is not atomic film thickness. No universal infeasibility certificate.'),open('results/electric-bilayer.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v306-electric-bilayer
+          path: results/
+  robust_bilayer:
+    runs-on: ubuntu-latest
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/robust-bilayer.log
+          import numpy as np
+          from scipy.optimize import minimize
+          import itertools,json
+          energies=np.array([.1,.5,1.,1.5,3.5,4.,6.,10.,20.,50.]); n=len(energies)
+          def evaluate(x,wl,angles,d,ns,width):
+              E=1239.841984/wl[:,None]
+              k=-1j*E/(energies**2-E**2-1j*width*E)
+              q=np.sin(np.deg2rad(angles))[:,None]
+              a=np.sqrt(1-q*q); b=np.sqrt(2.25-q*q); g=np.sqrt(ns*ns-q*q)
+              y=np.r_[a,1/a]; s=np.r_[b,2.25/b]; h=np.r_[g,ns*ns/g]
+              phase=2*np.pi*d*g/wl; phase=np.r_[phase,phase]
+              p=np.cos(phase); u=-1j*np.sin(phase)/h; v=-1j*h*np.sin(phase)
+              out=[]
+              for z1,z2 in ((k@x[:n],k@x[2*n:3*n]),(k@x[n:2*n],k@x[3*n:])):
+                  A=p+u*z2; B=u; C=z1*A+v+p*z2; D=z1*u+p
+                  den=y*(A+B*s)+C+D*s
+                  t=2*y/den; r=(y*(A+B*s)-C-D*s)/den
+                  T=s/y*abs(t)**2; R=abs(r)**2
+                  out.append((T,R,1-T-R))
+              return out[0][0]/(4*y*s/(y+s)**2),out[1][1],out[0][2],out[1][2]
+          eq=np.zeros((2,4*n));eq[0,:n]=1;eq[0,n:2*n]=-1;eq[1,2*n:3*n]=1;eq[1,3*n:]=-1
+          initial=np.array([.014963416]*9+[25.00248131597,2.632594666,.880558346,12.536318583,1.061961959,0,3.883581395,1.08207958,1.246396503,.061576806,1.752084224]+[0]*9+[24.982475175,3.174119951,.874599261,5.003995133,.867829092,1.568909926,.0959062646,2.5701245988,1.310974579,1.970222028,7.545794344])
+          rows=[]
+          for ns,d,width in itertools.product((1.,1.45,1.7),(10.,20.,40.),(.001,.01,.02)):
+              wl=np.arange(400.,701.,10.); angles=np.arange(0.,76.,15.)
+              def loss(x):
+                  t,r,a,b=evaluate(x,wl,angles,d,ns,width)
+                  z=np.concatenate([(t-.98).ravel(),(r-.52).ravel(),(.01-a).ravel(),(.01-b).ravel()])
+                  return float(np.mean(np.minimum(z,0)**2)+1e-11*np.sum(x*x))
+              res=minimize(loss,initial,method='SLSQP',bounds=[(0,100)]*(4*n),constraints=[{'type':'eq','fun':lambda x:eq@x},{'type':'ineq','fun':lambda x:100-x.reshape(4,n)[::2].sum()}],options={'maxiter':200,'ftol':1e-13})
+              x=res.x; cases=[]
+              for dd,nn,ww in itertools.product((d-1,d,d+1),(ns-.02 if ns>1 else ns,ns+.02),(width,width*2)):
+                  t,r,a,b=evaluate(x,np.arange(400.,700.001,.5),np.arange(0.,75.001,2.5),dd,nn,ww)
+                  cases.append([float(t.min()),float(r.min()),float(max(a.max(),b.max())),float(min(a.min(),b.min()))])
+              t,r,a,b=evaluate(x,np.arange(400.,700.001,.5),np.arange(0.,75.001,2.5),d,ns,width)
+              nominal=[float(t.min()),float(r.min()),float(max(a.max(),b.max()))]
+              worst=[min(z[0] for z in cases),min(z[1] for z in cases),max(z[2] for z in cases)]
+              conserved=bool(max(abs(eq@x))<1e-6 and x.reshape(4,n)[::2].sum()<=100+1e-6 and min(z[3] for z in cases)>=-1e-8)
+              violation=max(0,.95-worst[0],.5-worst[1],worst[2]-.02)
+              conversion=9.1093837e-31*8.8541878128e-12*299792458/(1.602176634e-19*1.054571817e-34)
+              rows.append(dict(index=ns,separation_nm=d,width_eV=width,nominal=nominal,worst=worst,conserved=conserved,violation=violation,proxy=bool(conserved and violation<=1e-7),oscillator_inventory_m2=float(x.reshape(4,n)[::2].sum()*conversion),redistributed_inventory_m2=float((abs(x[:n]-x[n:2*n]).sum()+abs(x[2*n:3*n]-x[3*n:]).sum())*.5*conversion),weights=x.tolist()))
+          summary=dict(count=len(rows),proxy_passes=sum(r['proxy'] for r in rows),best=min(rows,key=lambda r:(not r['conserved'],r['violation'])),qualified=0)
+          print('GS_V307',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Nominal optimization with sampled tolerance audit, nondispersive lossless spacer, prescribed cold/hot Lorentz weights, no nonlinear mechanism, no simultaneous illumination, no continuous certification or atomistic packing validation.'),open('results/robust-bilayer.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v307-robust-bilayer
+          path: results/
+  oscillator_budget:
+    runs-on: ubuntu-latest
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/oscillator-budget.log
+          import numpy as np
+          from scipy.optimize import minimize
+          import itertools,json
+          energies=np.array([.1,.5,1.,1.5,3.5,4.,6.,10.,20.,50.]); n=len(energies)
+          conv=9.1093837e-31*8.8541878128e-12*299792458/(1.602176634e-19*1.054571817e-34)
+          def evaluate(x,wl,angles,d,ns,width):
+              E=1239.841984/wl[:,None]; k=-1j*E/(energies**2-E**2-1j*width*E)
+              q=np.sin(np.deg2rad(angles))[:,None]
+              a=np.sqrt(1-q*q); b=np.sqrt(2.25-q*q); g=np.sqrt(ns*ns-q*q)
+              y=np.r_[a,1/a]; s=np.r_[b,2.25/b]; h=np.r_[g,ns*ns/g]
+              phase=2*np.pi*d*g/wl; phase=np.r_[phase,phase]
+              p=np.cos(phase); u=-1j*np.sin(phase)/h; v=-1j*h*np.sin(phase)
+              out=[]
+              for z1,z2 in ((k@x[:n],k@x[2*n:3*n]),(k@x[n:2*n],k@x[3*n:4*n])):
+                  A=p+u*z2; B=u; C=z1*A+v+p*z2; D=z1*u+p
+                  den=y*(A+B*s)+C+D*s
+                  t=2*y/den; r=(y*(A+B*s)-C-D*s)/den
+                  T=s/y*abs(t)**2; R=abs(r)**2
+                  out.append((T,R,1-T-R))
+              return out[0][0]/(4*y*s/(y+s)**2),out[1][1],out[0][2],out[1][2]
+          eq=np.zeros((2,4*n));eq[0,:n]=1;eq[0,n:2*n]=-1;eq[1,2*n:3*n]=1;eq[1,3*n:]=-1
+          initial=np.array([.017448616414]*9+[25.004949726,2.649440651,.89790104,12.555379967,1.084690161,0,3.852022519,1.072557339,1.24185635,.058615968,1.749523279]+[0]*9+[24.980243629,3.196655036,.897656804,5.028864903,.896548354,1.49711982,.067566332,2.56494177,1.311029361,1.971935572,7.547925676])
+          def delta(x): return np.r_[x[:n]-x[n:2*n],x[2*n:3*n]-x[3*n:4*n]]
+          rows=[]
+          for ns,d,width,penalty in itertools.product((1.,1.45,1.7),(10.,20.,40.),(.001,.01),(1e-6,1e-4)):
+              wl=np.arange(400.,701.,10.); angles=np.arange(0.,76.,15.)
+              def loss(x):
+                  t,r,a,b=evaluate(x,wl,angles,d,ns,width)
+                  z=np.concatenate([(t-.97).ravel(),(r-.515).ravel(),(.015-a).ravel(),(.015-b).ravel()])
+                  return float(np.mean(np.minimum(z,0)**2)+penalty*(np.sqrt(delta(x)**2+1e-10).sum()/2+.05*x.reshape(4,n)[::2].sum()))
+              res=minimize(loss,initial,method='SLSQP',bounds=[(0,100)]*(4*n),constraints=[{'type':'eq','fun':lambda x:eq@x},{'type':'ineq','fun':lambda x:100-x.reshape(4,n)[::2].sum()}],options={'maxiter':250,'ftol':1e-12})
+              x=res.x; cases=[]
+              for dd,nn,ww in itertools.product((d-1,d,d+1),(max(1,ns-.02),ns+.02),(width,width*2)):
+                  t,r,a,b=evaluate(x,np.arange(400.,700.001,.5),np.arange(0.,75.001,2.5),dd,nn,ww)
+                  cases.append([float(t.min()),float(r.min()),float(max(a.max(),b.max())),float(min(a.min(),b.min()))])
+              worst=[min(z[0] for z in cases),min(z[1] for z in cases),max(z[2] for z in cases)]
+              conserved=bool(max(abs(eq@x))<1e-6 and x.reshape(4,n)[::2].sum()<=100+1e-6 and min(z[3] for z in cases)>=-1e-8)
+              violation=max(0,.95-worst[0],.5-worst[1],worst[2]-.02)
+              rows.append(dict(index=ns,separation_nm=d,width_eV=width,penalty=penalty,worst=worst,conserved=conserved,violation=violation,proxy=bool(conserved and violation<=1e-7),inventory_m2=float(x.reshape(4,n)[::2].sum()*conv),redistributed_m2=float(abs(delta(x)).sum()*.5*conv),layer_inventory_m2=[float(x[:n].sum()*conv),float(x[2*n:3*n].sum()*conv)],weights=x.tolist()))
+          passing=[r for r in rows if r['proxy']]
+          best=min(passing,key=lambda r:r['redistributed_m2']) if passing else min(rows,key=lambda r:(not r['conserved'],r['violation']))
+          packing=[]
+          for pitch,electrons,fraction in itertools.product((.2,.3,.5),(1,4,8,16),(.1,.5,1.)):
+              layers=[int(np.ceil(v*(pitch*1e-9)**2/(electrons*fraction))) for v in best['layer_inventory_m2']]
+              thickness=sum(layers)*pitch
+              packing.append(dict(pitch_nm=pitch,electrons=electrons,usable_fraction=fraction,layers=layers,active_thickness_nm=thickness,thin_proxy=bool(thickness<=20)))
+          photons=10/300/(1.98644586e-25/(550e-9))
+          photon_budget=[]
+          for tau,absorption in itertools.product((1e-12,1e-9,1e-6,1e-3,.01),(.001,.01,.02)):
+              photon_budget.append(dict(lifetime_s=tau,absorbed_fraction=absorption,absorbed_photons_m2=photons*tau*absorption,required_redistributed_strength_per_absorbed_photon=best['redistributed_m2']/(photons*tau*absorption)))
+          summary=dict(count=len(rows),proxy_passes=len(passing),best=best,packing_count=len(packing),thin_packing=sum(r['thin_proxy'] for r in packing),best_packing=min(packing,key=lambda r:r['active_thickness_nm']),photon_budget=photon_budget,qualified=0)
+          print('GS_V308',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,packing=packing,limitations='Finite basis penalty optimization, sampled tolerance, ideal spacer, packing assumes cubic site density and usable directional oscillator strength. Photon budget conditional on absorption-driven steady population, not a universal bound on coherent response. No actual atomic composition or simultaneous selectivity.'),open('results/oscillator-budget.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v308-oscillator-budget
+          path: results/
+  collective_electronic:
+    runs-on: ubuntu-latest
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/collective-electronic.log
+          import numpy as np
+          from scipy.linalg import eigh
+          import itertools,json
+          e=1.602176634e-19; hb=1.054571817e-34; me=9.1093837e-31
+          kb=8.617333262e-5; eps=8.8541878128e-12; c=299792458.
+          inventory=6.566072039856357e21; target=3.013427677836008e21
+          required=target/inventory
+          # Permutation-symmetric spin sector: optimistic coherent electronic domains.
+          # H=gap*Jz - coupling*Jx^2/N - dipole*field*Jx.
+          # Static bias is a diagnostic, not a visible-frequency pump.
+          bins=np.array([0.,.1,.5,1.,1.5,2.,2.5,3.5,4.,6.,10.,20.,50.,np.inf])
+          def spectrum(H,D,T):
+              E,U=eigh(H); p=np.exp(-(E-E[0])/(kb*T));p/=p.sum()
+              M=U.T@D@U; de=E[None,:]-E[:,None]
+              f=2*me*e/hb**2*np.maximum(de,0)*np.maximum(p[:,None]-p[None,:],0)*abs(M)**2
+              mask=de>1e-10
+              hist=np.histogram(de[mask],bins=bins,weights=f[mask])[0]
+              return hist,float(f.sum()),float(p[0])
+          rows=[]
+          field=np.sqrt(2*(10/300)/(eps*c))
+          for N,gap,J,dip,T in itertools.product((4,16,64),(0.1,1.,2.5),(.0,.5,1.,2.5),(1.,3.),(253.15,298.15,358.15)):
+              m=np.arange(N+1)-N/2
+              Jz=np.diag(m); off=.5*np.sqrt((N/2-m[:-1])*(N/2+m[:-1]+1))
+              Jx=np.diag(off,1)+np.diag(off,-1)
+              H=gap*Jz-J*(Jx@Jx)/N
+              D=dip*1e-10*Jx
+              cold,fc,p0=spectrum(H,D,T)
+              hot,fh,p1=spectrum(H-field*D,D,T)
+              # Compare absolute binned strength; do not normalize away missing sum rule.
+              budget=4*N
+              redistributed=float(abs(hot-cold).sum()/2/budget)
+              conserved=bool(max(fc,fh)<=budget*(1+1e-8) and abs(fc-fh)<=.01*budget)
+              rows.append(dict(N=N,gap_eV=gap,coupling_eV=J,dipole_A=dip,temperature_K=T,field_V_m=float(field),cold_strength=fc,hot_strength=fh,ground_population=p0,redistributed_fraction=redistributed,target_ratio=redistributed/required,sum_rule_proxy=conserved,proxy=bool(conserved and redistributed>=required),cold_bins=cold.tolist(),hot_bins=hot.tolist()))
+          eligible=[r for r in rows if r['sum_rule_proxy']]
+          # Independent population benchmark: required strength per photon and domain size.
+          population=[]
+          flux=(10/300)/(1.98644586e-25/(550e-9))
+          for tau,A,fsite in itertools.product((1e-9,1e-6,1e-3,.01),(.001,.02),(1,4,16)):
+              strength=target/(flux*A*tau); sites=strength/fsite
+              population.append(dict(lifetime_s=tau,absorption=A,strength_per_photon=strength,minimum_sites=sites,domain_radius_m=float(np.sqrt(sites/(np.pi*(inventory/fsite)))),assumption='one absorbed photon affects one domain, full site oscillator redistribution, no overlap'))
+          summary=dict(count=len(rows),sum_rule_eligible=len(eligible),proxy_passes=sum(r['proxy'] for r in rows),best=max(eligible,key=lambda r:r['target_ratio']) if eligible else None,best_population=min(population,key=lambda r:r['minimum_sites']),required_fraction=required,qualified=0)
+          print('GS_V309',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,population=population,bins_eV=[str(v) for v in bins],limitations='Symmetric spin sector only, not full thermal Hilbert space; static field diagnostic not optical nonlinear response; four-electron directional sum budget assumed, not derived from complete microscopic Hamiltonian; binned spectral changes sensitive to bin edges; no optical scattering or simultaneous illumination.'),open('results/collective-electronic.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v309-collective-electronic
+          path: results/
+  continuous_electronic:
+    runs-on: ubuntu-latest
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/continuous-electronic.log
+          import numpy as np
+          from scipy.linalg import eigh
+          import itertools,json
+          e=1.602176634e-19; hb=1.054571817e-34; me=9.1093837e-31
+          kb=8.617333262e-5; eps=8.8541878128e-12; c=299792458.
+          required=3.013427677836008e21/6.566072039856357e21
+          field=np.sqrt(2*(10/300)/(eps*c))
+          def transitions(H,D,T):
+              E,U=eigh(H); p=np.exp(-(E-E[0])/(kb*T));p/=p.sum()
+              M=U.T@D@U; de=E[None,:]-E[:,None]
+              mask=de>1e-10
+              d=de[mask]; dip=abs(M[mask]); pop=(p[:,None]-p[None,:])[mask]
+              f=2*me*e/hb**2*d*pop*dip**2
+              return d,dip,pop,f
+          # Exact integrated Lorentzian mass in finite intervals, no hard assignment.
+          edges=np.unique(np.r_[np.arange(-1.,8.0001,.002),np.arange(8.,60.001,.05),-np.inf,np.inf])
+          def smooth(d,f,w):
+              out=np.zeros(len(edges)-1)
+              for start in range(0,len(d),128):
+                  sl=slice(start,start+128)
+                  C=np.arctan((edges[:,None]-d[sl])/(w/2))/np.pi
+                  out+=np.diff(C,axis=0)@f[sl]
+              assert abs(out.sum()-f.sum())<1e-8*max(1,f.sum())
+              return out
+          rows=[]
+          for N,gap,J,dip,T in itertools.product((4,16,64),(.1,1.,2.5),(0.,.5,1.,2.5),(1.,3.),(253.15,298.15,358.15)):
+              m=np.arange(N+1)-N/2; off=.5*np.sqrt((N/2-m[:-1])*(N/2+m[:-1]+1))
+              X=np.diag(off,1)+np.diag(off,-1)
+              H=gap*np.diag(m)-J*(X@X)/N; D=dip*1e-10*X
+              dc,mu,pop,fc=transitions(H,D,T)
+              dh,_,_,fh=transitions(H-field*D,D,T)
+              budget=4*N
+              conserved=bool(max(fc.sum(),fh.sum())<=budget*(1+1e-8) and abs(fc.sum()-fh.sum())<=.01*budget)
+              for width in (.001,.01,.1):
+                  cold=smooth(dc,fc,width);hot=smooth(dh,fh,width)
+                  fraction=float(abs(hot-cold).sum()/2/budget)
+                  # Independent transition RWA saturation diagnostic, not a multilevel solution.
+                  for wavelength in (450.,550.,650.):
+                      photon=1239.841984/wavelength
+                      for tau in (1e-12,1e-9,1e-6):
+                          T2=2*hb/(width*e)
+                          omega=e*mu*field/hb
+                          s=omega**2*tau*T2/(1+((dc-photon)*e*T2/hb)**2)
+                          depleted=float(np.sum(fc*s/(1+s))/budget)
+                          rows.append(dict(N=N,gap_eV=gap,coupling_eV=J,dipole_A=dip,temperature_K=T,width_eV=width,wavelength_nm=wavelength,lifetime_s=tau,static_fraction=fraction,static_ratio=fraction/required,saturation_depletion_fraction=depleted,saturation_ratio=depleted/required,sum_rule_proxy=conserved))
+          eligible=[r for r in rows if r['sum_rule_proxy']]
+          summary=dict(count=len(rows),hamiltonians=216,eligible=len(eligible),static_passes=sum(r['static_ratio']>=1 for r in eligible),saturation_passes=sum(r['saturation_ratio']>=1 for r in eligible),best_static=max(eligible,key=lambda r:r['static_ratio']),best_saturation=max(eligible,key=lambda r:r['saturation_ratio']),required_fraction=required,qualified=0)
+          print('GS_V310',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Continuous Lorentzian integrated spectral diagnostic; finite symmetric spin sector, assumed oscillator budget. Static bias not optical drive. Independent transition saturation neglects shared populations, coherent multilevel effects and optical scattering; depletion is not redistribution or a universal bound. No simultaneous weak/bright validation.'),open('results/continuous-electronic.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v310-continuous-electronic
+          path: results/

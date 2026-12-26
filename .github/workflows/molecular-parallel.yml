@@ -1,0 +1,45 @@
+name: Molecular parallel screening
+on:
+  workflow_dispatch:
+jobs:
+  chemistry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        candidate: [azobenzene, aminoazobenzene, push_pull, ortho_fluoro_amino]
+    defaults:
+      run:
+        shell: bash -el {0}
+    env:
+      OMP_NUM_THREADS: 2
+      OPENBLAS_NUM_THREADS: 2
+      MKL_NUM_THREADS: 2
+      CANDIDATE: ${{ matrix.candidate }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: glareshield-chemistry
+          environment-file: simulation/chemistry-environment.yml
+      - name: Screen individual molecule
+        run: |
+          python -u - <<'PY'
+          import os
+          from pathlib import Path
+          p=Path("simulation/molecular_screen.py")
+          code=p.read_text()
+          old="for name,smi in candidates.items():"
+          assert code.count(old)==1
+          code=code.replace(old,"for name,smi in candidates.items():\n        if name != __import__('os').environ['CANDIDATE']: continue")
+          exec(compile(code,str(p),"exec"))
+          PY
+          cat results/molecular_screen.csv
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: molecular-${{ matrix.candidate }}
+          path: results/
