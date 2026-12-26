@@ -1,4 +1,4 @@
-name: V31.7 cooperative nucleation barrier and retention audit
+name: V31.8 detailed balance photon limited domain kinetics
 on:
   workflow_dispatch:
   pull_request:
@@ -3252,4 +3252,50 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v317-cooperative-nucleation
+          path: results/
+  detailed_balance_domain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/kinetics.log
+          import numpy as np
+          import itertools,json
+          kb=8.617333262e-5; e=1.602176634e-19
+          photon=1239.841984/550
+          inventory=6.566072039856357e21; target=3.013427677836008e21/inventory
+          rows=[]
+          # Abstract two-state transition state: forward and reverse share
+          # a saddle, ensuring dark detailed balance. Photon arrival caps
+          # assisted transitions; finite excitation lifetime limits yield.
+          for F,G,B,eta,nu,tex,A in itertools.product((1e8,3.1248542426550585e8,1e9,1e10),(.3,.6,1.,2.),(.6,.9,1.2,1.5,2.,2.3,2.6),(.5,1.),(1e9,1e12),(1e-9,1e-6,1e-3),(.001,.01,.02)):
+              if B<G:continue
+              density=inventory/F
+              vals=[]
+              for T in (253.15,298.15,358.15):
+                  up=nu*np.exp(-B/(kb*T)); down=nu*np.exp(-(B-G)/(kb*T))
+                  assisted=nu*np.exp(-max(0,B-eta*photon)/(kb*T))
+                  q=assisted/(assisted+1/tex)
+                  def pop(lux):
+                      arrival=(lux/300)/(photon*e)*A/density
+                      rate=up+arrival*q
+                      return rate/(rate+down),rate+down
+                  p0,k0=pop(.1); p1,k1=pop(10)
+                  vals.append(dict(T=T,cold=p0,redistribution=p1-p0,rise90_s=np.log(10)/k1,recovery90_s=np.log(10)/k0,yield_proxy=q))
+              cold=max(v['cold'] for v in vals); red=min(v['redistribution'] for v in vals)
+              rise=max(v['rise90_s'] for v in vals); rec=max(v['recovery90_s'] for v in vals)
+              rows.append(dict(domain_strength=F,free_energy_eV=G,forward_barrier_eV=B,reverse_barrier_eV=B-G,energy_fraction=eta,attempt_s=nu,excitation_lifetime_s=tex,absorption=A,max_cold=cold,min_redistribution=red,max_rise90_s=rise,max_recovery90_s=rec,proxy=bool(cold<=.01 and red>=target and rise<=.01 and rec<=.1)))
+          passes=[r for r in rows if r['proxy']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),best=min(passes,key=lambda r:r['domain_strength']) if passes else None,max_redistribution_with_cold_and_speed=max((r['min_redistribution'] for r in rows if r['max_cold']<=.01 and r['max_rise90_s']<=.01 and r['max_recovery90_s']<=.1),default=0),qualified=0)
+          print('GS_V318',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Abstract shared saddle, constant absorption, optimistic photon-assisted barrier reduction, full oscillator transfer assumed. No microscopic Hamiltonian or simultaneous optical selectivity. Excitation lifetime independent of domain lifetime.'),open('results/kinetics.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v318-detailed-balance
           path: results/
