@@ -1,4 +1,4 @@
-name: V24.5.1 cooperative threshold thermodynamic feasibility
+name: V24.5.2 inverse physical feasibility audit
 on:
   workflow_dispatch:
   pull_request:
@@ -41,7 +41,7 @@ jobs:
         with:
           name: nonlinear-targets
           path: results/
-  cooperative:
+  inverse:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -49,64 +49,50 @@ jobs:
         temperature: [253.15, 298.15, 358.15]
     env:
       TEMPERATURE: ${{ matrix.temperature }}
-      OPENBLAS_NUM_THREADS: '1'
     steps:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install 'numpy<2' scipy
       - run: |
           set -o pipefail
           mkdir -p results
-          python -u - <<'PY' | tee results/cooperative.log
-          import numpy as np, itertools, json, os
-          from scipy.special import gammaln, softmax
-          from scipy.linalg import eigh_tridiagonal
+          python -u - <<'PY' | tee results/inverse.log
+          import math,itertools,json,os
           T=float(os.environ['TEMPERATURE'])
-          kb=1.380649e-23; e=1.602176634e-19; eps=8.8541878128e-12; c=299792458.
-          I=10/300; weak=I/100
+          kb=1.380649e-23; c=299792458.; h=6.62607015e-34; e=1.602176634e-19
+          I=10/300; weak=I/100; kt=kb*T
+          # Ideal two-state equilibrium: p=logistic((optical_bias-bias)/kBT).
+          # Necessary differential bias for p_weak<=.05 and p_bright>=.55.
+          logit=lambda p:math.log(p/(1-p))
           rows=[]
-          # Finite Curie-Weiss electronic order parameter, not chemical conversion.
-          # Cycle-averaged optical bias from differential polarizability volume.
-          # H=-J*M^2/(2N)+(bias-optical_bias)*M/2.
-          # Exact equilibrium over magnetization sectors, with single-site
-          # heat-bath kinetics satisfying detailed balance.
-          for N,jratio,biasratio,volume,enhance,attempt in itertools.product((16,64,256,1024),(.5,1.,1.5,2.),(0.,.01,.1),(1e-29,1e-26,1e-23),(1.,1e4,1e8),(1e9,1e12)):
-              m=np.arange(N+1); M=2*m-N
-              J=jratio*kb*298.15; bias=biasratio*kb*298.15
-              logdeg=gammaln(N+1)-gammaln(m+1)-gammaln(N-m+1)
-              def state(intensity):
-                  optical=2*np.pi*volume*enhance*intensity/c
-                  H=-J*M*M/(2*N)+(bias-optical)*M/2
-                  p=softmax(logdeg-H/(kb*T))
-                  # Logistic heat-bath rates for adding/removing one ordered site.
-                  from scipy.special import expit
-                  up=(N-m[:-1])*attempt*expit(-(H[1:]-H[:-1])/(kb*T))
-                  down=m[1:]*attempt*expit((H[1:]-H[:-1])/(kb*T))
-                  diag=-np.r_[up,0.]-np.r_[0.,down]
-                  # Symmetric similarity transform of reversible generator.
-                  vals=eigh_tridiagonal(diag/attempt,np.sqrt(up/attempt)*np.sqrt(down/attempt),select='i',select_range=(N-1,N),eigvals_only=True)
-                  gap=max(0.,-vals[0]*attempt)
-                  tau=1/gap if gap>attempt*1e-12 else None
-                  mean=float(p@(m/N)); std=float(np.sqrt(p@((m/N-mean)**2)))
-                  assert abs(p.sum()-1)<1e-12
-                  return mean,std,tau,optical
-              lo=state(weak); hi=state(I); off=state(0.)
-              contrast=hi[0]-lo[0]
-              # Order parameter is NOT reflectance. Even ideal mapping must
-              # first meet these necessary contrast/noise/kinetic proxies.
-              passed=lo[0]<=.05 and contrast>=.5 and max(lo[1],hi[1])<=.05 and hi[2] is not None and off[2] is not None and hi[2]<=.01 and off[2]<=.1
-              rows.append(dict(N=N,J_over_kBT298=jratio,bias_over_kBT298=biasratio,polarizability_volume_m3=volume,field_intensity_enhancement=enhance,attempt_Hz=attempt,weak_order=lo[0],bright_order=hi[0],contrast=contrast,weak_std=lo[1],bright_std=hi[1],response_s=hi[2],recovery_s=off[2],optical_bias_over_kBT=hi[3]/(kb*T),proxy_pass=bool(passed)))
-          def scalar(v):
-              if isinstance(v,np.generic): return v.item()
-              raise TypeError(type(v).__name__)
-          best=max(rows,key=lambda r:r['contrast'])
-          realistic=[r for r in rows if r['field_intensity_enhancement']==1]
-          passes=[r for r in rows if r['proxy_pass']]
-          print('GS_COOPERATIVE',json.dumps(dict(T_K=T,count=len(rows),best=best,best_unenhanced=max(realistic,key=lambda r:r['contrast']),proxy_passes=len(passes),best_pass=min(passes,key=lambda r:r['field_intensity_enhancement']) if passes else None,qualified=0),default=scalar,allow_nan=False))
-          json.dump(dict(rows=rows,limitations='Equilibrium finite mean-field electronic model, assumed optical differential polarizability and enhancement, reversible single-site kinetics; spectral gap is relaxation diagnostic not exact switching time; no optical mapping, hysteresis sweep, material realization or source selectivity.'),open('results/cooperative.json','w'),default=scalar,allow_nan=False)
+          for N,v,g,Q,t,attempt in itertools.product((16,1024,1000000,1000000000),(1e-29,1e-26,1e-23),(1.,1e4,1e8),(10.,100.,10000.),(1e-9,1e-7,1e-5),(1e9,1e12)):
+              delta=2*math.pi*N*v*g*(I-weak)/c
+              required=kt*(logit(.55)-logit(.05))
+              # Independent binary domains: variance of averaged order <=.05^2.
+              domains=math.ceil(.25/.05**2)
+              # Optimistic single-mode critical coupling energy storage estimate.
+              omega=2*math.pi*c/550e-9
+              lifetime=Q/omega
+              g_cap=2*c*lifetime/t
+              bandwidth=550/Q
+              # Arrhenius diagnostic, assuming a single barrier and attempt rate.
+              barrier_response=kt*math.log(attempt*.01)/e
+              barrier_recovery=kt*math.log(attempt*.1)/e
+              # Photon budget per assumed domain footprint at 550 nm in 10 ms.
+              area=N*(.5e-9)**2
+              photons=I*area*.01/(h*c/550e-9)
+              # Single resonance covering 450--650 nm is a deliberately restrictive proxy.
+              bias_ok=delta>=required
+              enhancement_ok=g<=g_cap
+              broadband_single_mode=bandwidth>=200
+              rows.append(dict(N=N,volume_m3=v,enhancement=g,Q=Q,thickness_m=t,attempt_Hz=attempt,required_bias_eV=required/e,bias_ratio=delta/required,required_enhancement=required*c/(2*math.pi*N*v*(I-weak)),enhancement_cap=g_cap,linewidth_nm=bandwidth,storage_lifetime_s=lifetime,max_response_barrier_eV=barrier_response,max_recovery_barrier_eV=barrier_recovery,photons_per_domain_10ms=photons,independent_domains_noise_proxy=domains,bias_ok=bias_ok,enhancement_ok=enhancement_ok,single_mode_bandwidth_ok=broadband_single_mode))
+          # Inverse minimum coupling per site, not a universal material bound.
+          compatible=[r for r in rows if r['bias_ok'] and r['enhancement_ok']]
+          best=max(rows,key=lambda r:r['bias_ratio']*min(1,r['enhancement_cap']/r['enhancement']))
+          print('GS_INVERSE',json.dumps(dict(T_K=T,count=len(rows),required_bias_eV=rows[0]['required_bias_eV'],bias_passes=sum(r['bias_ok'] for r in rows),bias_storage_passes=len(compatible),single_mode_joint_passes=sum(r['single_mode_bandwidth_ok'] for r in compatible),best_storage_limited=best,qualified=0),allow_nan=False))
+          json.dump(dict(rows=rows,limitations='Ideal two-state equilibrium necessary bias for specified order proxy, not reflection. Storage cap is optimistic single-mode estimate, not universal. Photon count is diagnostic, not a required absorption budget. Arrhenius barriers are conditional, not computed material barriers. No source selectivity or material realization.'),open('results/inverse.json','w'),allow_nan=False)
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: cooperative-${{ matrix.temperature }}
+          name: inverse-${{ matrix.temperature }}
           path: results/
