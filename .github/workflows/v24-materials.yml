@@ -1,4 +1,4 @@
-name: V33.2 hybrid excitation stability and interaction budget
+name: V33.3 inverse hybrid material property envelope
 on:
   workflow_dispatch:
   pull_request:
@@ -3892,4 +3892,46 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v332-hybrid-stability
+          path: results/
+  inverse_hybrid_envelope:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/inverse.log
+          import numpy as np
+          import itertools,json
+          h=1.054571817e-34; e=1.602176634e-19; me=9.1093837e-31
+          flux=(10/300)/(h*2*np.pi*299792458/550e-9)
+          rows=[]
+          for angle,mc,gc,gx,margin,A,tau in itertools.product((.1,.5,1.,5.,15.),(1e-8,1e-7,1e-6,1e-5),(1e-8,1e-7,1e-6,1e-5),(1e-5,1e-4,.001,.01),(1.1,1.5,2.),(.001,.02),(1e-6,1e-3,.01)):
+              L=158.717102733*np.sin(np.deg2rad(.1))/np.sin(np.deg2rad(angle))
+              X=np.geomspace(1e-4,.99,401)
+              mass=1/(X/.1+(1-X)/mc)
+              width=X*gx+(1-X)*gc
+              n=flux*A*tau*1e-12
+              # 0.193 is a conservative rounded upper bound on sampled
+              # threshold for these kernels; not a rigorous global proof.
+              cap=h*h/(2*mass*me*(L*1e-6)**2)/e/(margin*.193)
+              required=width/.49
+              Umin=required/(X*X*n)
+              Umax=cap/(X*X*n)
+              valid=(required<=cap)&(tau>=h/(e*width))
+              feasible=np.flatnonzero(valid)
+              i=int(feasible[np.argmin(Umin[feasible])]) if len(feasible) else int(np.argmax(cap/required))
+              rows.append(dict(angle=angle,L_um=float(L),photon_mass=mc,photon_width_eV=gc,exciton_width_eV=gx,margin=margin,absorption=A,lifetime_s=tau,X=float(X[i]),density_um2=float(n),required_U_eV_um2=float(Umin[i]),maximum_U_eV_um2=float(Umax[i]),stability_ratio=float(cap[i]/required[i]),inverse_feasible=bool(valid[i]),within_previous_U_budget=bool(valid[i] and Umin[i]<=.01)))
+          passes=[r for r in rows if r['within_previous_U_budget']]
+          wide=[r for r in passes if r['angle']==.1]
+          summary=dict(count=len(rows),fraction_evaluations=len(rows)*401,inverse_feasible=sum(r['inverse_feasible'] for r in rows),budget_passes=len(passes),wide_angle_passes=len(wide),best_wide=min(wide,key=lambda r:r['required_U_eV_um2'],default=None),best_wide_previous_range=min((r for r in wide if r['photon_mass']>=1e-6 and r['photon_width_eV']>=1e-6 and r['exciton_width_eV']>=.001),key=lambda r:r['required_U_eV_um2'],default=None),qualified=0)
+          print('GS_V333',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Inverse phenomenological hybrid model, optimistic independent constituent mass and linewidth, assumed unit yield and fixed absorption. Expanded parameter range is speculative. Sampled stability bound with margin. No radiative or broadband dispersion consistency, no actual reflection or material qualification.'),open('results/inverse.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v333-inverse-hybrid
           path: results/
