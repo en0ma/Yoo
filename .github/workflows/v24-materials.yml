@@ -1,4 +1,4 @@
-name: V24.5.3 oscillator constrained distributed resonance audit
+name: V25.0 physical feasibility and mode discrimination
 on:
   workflow_dispatch:
   pull_request:
@@ -41,60 +41,56 @@ jobs:
         with:
           name: nonlinear-targets
           path: results/
-  constrained:
+  feasibility:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        temperature: [253.15, 298.15, 358.15]
-    env:
-      TEMPERATURE: ${{ matrix.temperature }}
     steps:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install 'numpy<2'
+      - run: pip install 'numpy<2' scipy
       - run: |
           set -o pipefail
           mkdir -p results
-          python -u - <<'PY' | tee results/constrained.log
-          import numpy as np, itertools, json, os
-          T=float(os.environ['TEMPERATURE'])
-          e=1.602176634e-19; me=9.1093837e-31; eps=8.8541878128e-12
-          c=299792458.; hbar=1.054571817e-34; kb=1.380649e-23
-          I=10/300; weak=I/100; required=kb*T*(np.log(.55/.45)-np.log(.05/.95))
-          wl=np.arange(450.,651.,2.)*1e-9; omega=2*np.pi*c/wl
+          python -u - <<'PY' | tee results/feasibility.log
+          import numpy as np, itertools, json
+          from scipy.optimize import brentq
+          # Lossless instantaneous scalar Kerr sheet benchmark:
+          # x = a/(1+x*x), R=x*x/(1+x*x), a proportional to incident intensity.
+          # Probe transmission is a conditional scalar cross-phase diagnostic,
+          # not a full coherent pump-probe scattering calculation.
           rows=[]
-          # Passive Lorentz oscillator sheet; total oscillator strength per site
-          # is fixed and shared across resonances, not multiplied by their number.
-          for N,pitch,f,nres,center,width,thickness in itertools.product((1024,1000000,1000000000),(.5e-9,5e-9,50e-9),(1.,4.),(1,5,21),(2.3,4.,6.),(.01,.1,.5),(1e-9,1e-7)):
-              energies=np.linspace(center-.4,center+.4,nres) if nres>1 else np.array([center])
-              w0=energies*e/hbar; gamma=width*e/hbar
-              alpha=(e*e/me)*(f/nres)*np.sum(1/(w0[:,None]**2-omega[None,:]**2-1j*gamma*omega[None,:]),axis=0)
-              density=1/pitch**2
-              sheet=density*alpha/eps
-              z=-1j*omega/c*sheet
-              t=2/(2+z); r=t-1
-              trans=abs(t)**2; refl=abs(r)**2; absorb=1-trans-refl
-              assert np.min(absorb)>=-1e-12
-              # Optimistic differential polarizability magnitude: compare this
-              # spectrum with an optically inactive state. Not a derived pair of states.
-              # Local sheet field, no independently assigned enhancement.
-              bias=N*abs(alpha.real)*abs(t)**2*(I-weak)/(2*eps*c)
-              # Thin sheet model only valid when thickness is small vs wavelength.
-              thin=thickness/min(wl)<=.05
-              # Generous coherence requirement, not a computed coherence length.
-              span=np.sqrt(N)*pitch
-              transparent=bool(np.min(trans)>=.95 and np.max(absorb)<=.02)
-              bias_ok=bool(np.min(bias)>=required)
-              rows.append(dict(N=N,pitch_nm=pitch*1e9,span_um=span*1e6,oscillator_strength=f,resonances=nres,center_eV=center,width_eV=width,thickness_nm=thickness*1e9,min_T=float(np.min(trans)),max_A=float(np.max(absorb)),max_R=float(np.max(refl)),min_bias_ratio=float(np.min(bias)/required),max_bias_ratio=float(np.max(bias)/required),max_alpha_volume_m3=float(np.max(abs(alpha))/(4*np.pi*eps)),thin_sheet_valid=bool(thin),transparent=transparent,bias_ok=bias_ok,joint=bool(thin and transparent and bias_ok)))
-          valid=[r for r in rows if r['thin_sheet_valid']]
-          transparent=[r for r in valid if r['transparent']]
-          best=max(valid,key=lambda r:r['min_bias_ratio'])
-          print('GS_CONSTRAINED',json.dumps(dict(T_K=T,count=len(rows),valid_count=len(valid),transparent_count=len(transparent),bias_count=sum(r['bias_ok'] for r in valid),joint_count=sum(r['joint'] for r in valid),best=best,best_transparent=max(transparent,key=lambda r:r['min_bias_ratio']) if transparent else None,qualified=0),allow_nan=False))
-          json.dump(dict(rows=rows,limitations='Passive independent Lorentz oscillators with fixed per-site oscillator budget; differential polarizability is an optimistic inactive-state comparison, not a rigorous bound. Thin free-standing sheet only. No collective Hamiltonian, actual coherence, nonlinear reflection, source selectivity or kinetic validation. Thickness is a validity gate, not a separate optical model.'),open('results/constrained.json','w'),allow_nan=False)
+          for R,ratio,cross in itertools.product((.1,.25,.5),(.001,.01,.1),(0.,.1,.2294157339,.5,1.,2.)):
+              x=np.sqrt(R/(1-R)); a=x*(1+x*x)
+              y=brentq(lambda y:y*(1+y*y)-a*ratio,0,a)
+              weak_alone=1/(1+y*y)
+              probe=1/(1+(cross*x)**2)
+              assert abs(1/(1+x*x)+R-1)<1e-12
+              rows.append(dict(pump_R=R,weak_intensity_ratio=ratio,cross_self=cross,weak_alone_T=weak_alone,conditional_probe_T=probe,proxy_pass=bool(probe>=.95 and weak_alone>=.95 and R>=.5)))
+          # Same-mode indistinguishability: a deterministic response sees the
+          # total complex amplitude, not its arbitrary decomposition.
+          same=[]
+          for phase,ratio in itertools.product(np.linspace(0,2*np.pi,17),(.001,.01,.1,1.)):
+              total=1+np.sqrt(ratio)*np.exp(1j*phase)
+              intensity=abs(total)**2
+              x=brentq(lambda x:x*(1+x*x)-2*intensity,0,max(1,2*intensity))
+              t=1/(1-1j*x); r=t-1
+              assert abs(abs(t)**2+abs(r)**2-1)<1e-12
+              same.append(dict(phase=float(phase),ratio=ratio,total_intensity=float(intensity),T=float(abs(t)**2),R=float(abs(r)**2)))
+          # Ideal finite aperture mode overlap, uniform plane-wave illumination.
+          # This is a distinguishability diagnostic, not a material response.
+          modes=[]
+          for wl,L,angle in itertools.product((450e-9,550e-9,650e-9),(1e-6,10e-6,100e-6,1e-3),(0,.01,.1,1,5,45)):
+              overlap=float(np.sinc(L*np.sin(np.deg2rad(angle))/wl)**2)
+              modes.append(dict(wavelength_nm=wl*1e9,aperture_um=L*1e6,angle_deg=angle,overlap=overlap,ideal_orthogonal_fraction=1-overlap))
+          # Linear Fresnel benchmark for lossless dielectric interface.
+          for n in (1.,1.5,2.,3.):
+              R=((1-n)/(1+n))**2; T=4*n/(1+n)**2
+              assert abs(R+T-1)<1e-12
+          report=dict(kerr_cases=len(rows),conditional_proxy_passes=sum(r['proxy_pass'] for r in rows),local_cross2_passes=sum(r['proxy_pass'] for r in rows if r['cross_self']==2),same_mode_cases=len(same),mode_cases=len(modes),qualified=0)
+          print('GS_V25',json.dumps(report,allow_nan=False))
+          json.dump(dict(summary=report,kerr=rows,same_mode=same,modes=modes,limitations='Scalar lossless sheet and aperture overlap diagnostics only. Same-mode source labels are not observables; distinct modes may be discriminated. No universal nonlinear material bound, no actual architecture or full pump-probe solution.'),open('results/feasibility.json','w'),allow_nan=False)
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: constrained-${{ matrix.temperature }}
+          name: v25-feasibility
           path: results/
