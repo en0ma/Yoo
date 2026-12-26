@@ -1,4 +1,4 @@
-name: V28.5 fixed interaction thermal robustness and critical domain audit
+name: V28.6 long range dipolar interaction and thermal energy audit
 on:
   workflow_dispatch:
   pull_request:
@@ -1615,4 +1615,38 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v285-fixed-critical
+          path: results/
+  dipolar_collective:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/dipolar.log
+          import math,itertools,json
+          # Optimistic absolute dipole interaction bound, no cancellation.
+          # 2D square lattice sum of 1/r^3 converges; bound tail by
+          # grouping Chebyshev shells (8n sites, r>=n*a).
+          kb=8.617333262e-5; coul=14.399645478
+          S=8*math.pi**2/6
+          rows=[]
+          for a,d,er,L,n in itertools.product((.2,.3,.5,1.),(.1,1.,5.,10.),(1.,4.,10.,30.),(10e-6,100e-6,1e-3),(1,15,100)):
+              # a in nm, d in e Angstrom. Maximum angular factor 2.
+              pair=2*coul*d*d/(er*(10*a)**3)
+              M=math.pi*(L/(a*1e-9))**2
+              # Uniform normalized excitation density: row sum bound on shift.
+              shift=pair*S*n/M
+              # Direct interaction at domain radius, not a correlation length.
+              far=2*coul*d*d*n/(er*(L*1e10)**3)
+              rows.append(dict(pitch_nm=a,dipole_eA=d,relative_permittivity=er,radius_m=L,excitations=n,sites=M,nearest_pair_bound_eV=pair,lattice_row_sum_bound_eV=pair*S,uniform_shift_bound_eV=shift,far_field_bound_eV=far,shift_to_required=shift/4.374749498997996,far_to_kBT_85C=far/(kb*358.15),optical_shift_proxy=shift>=4.374749498997996))
+          summary=dict(count=len(rows),optical_shift_passes=sum(r['optical_shift_proxy'] for r in rows),best=max(rows,key=lambda r:r['uniform_shift_bound_eV']),qualified=0)
+          print('GS_V286',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Absolute upper bound for pairwise point dipoles on a single square lattice, uniform normalized excitations, static scalar screening, no cancellations. Extreme dipoles and small spacing may invalidate point approximation. No collective instability, exchange, cavity mediation or optical response calculation. No material qualification.'),open('results/dipolar.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v286-dipolar
           path: results/
