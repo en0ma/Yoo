@@ -1,4 +1,4 @@
-name: V30.8 oscillator redistribution minimization and atomic budget
+name: V30.9 quantum collective electronic spectral response
 on:
   workflow_dispatch:
   pull_request:
@@ -2769,4 +2769,65 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v308-oscillator-budget
+          path: results/
+  collective_electronic:
+    runs-on: ubuntu-latest
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/collective-electronic.log
+          import numpy as np
+          from scipy.linalg import eigh
+          import itertools,json
+          e=1.602176634e-19; hb=1.054571817e-34; me=9.1093837e-31
+          kb=8.617333262e-5; eps=8.8541878128e-12; c=299792458.
+          inventory=6.566072039856357e21; target=3.013427677836008e21
+          required=target/inventory
+          # Permutation-symmetric spin sector: optimistic coherent electronic domains.
+          # H=gap*Jz - coupling*Jx^2/N - dipole*field*Jx.
+          # Static bias is a diagnostic, not a visible-frequency pump.
+          bins=np.array([0.,.1,.5,1.,1.5,2.,2.5,3.5,4.,6.,10.,20.,50.,np.inf])
+          def spectrum(H,D,T):
+              E,U=eigh(H); p=np.exp(-(E-E[0])/(kb*T));p/=p.sum()
+              M=U.T@D@U; de=E[None,:]-E[:,None]
+              f=2*me*e/hb**2*np.maximum(de,0)*np.maximum(p[:,None]-p[None,:],0)*abs(M)**2
+              mask=de>1e-10
+              hist=np.histogram(de[mask],bins=bins,weights=f[mask])[0]
+              return hist,float(f.sum()),float(p[0])
+          rows=[]
+          field=np.sqrt(2*(10/300)/(eps*c))
+          for N,gap,J,dip,T in itertools.product((4,16,64),(0.1,1.,2.5),(.0,.5,1.,2.5),(1.,3.),(253.15,298.15,358.15)):
+              m=np.arange(N+1)-N/2
+              Jz=np.diag(m); off=.5*np.sqrt((N/2-m[:-1])*(N/2+m[:-1]+1))
+              Jx=np.diag(off,1)+np.diag(off,-1)
+              H=gap*Jz-J*(Jx@Jx)/N
+              D=dip*1e-10*Jx
+              cold,fc,p0=spectrum(H,D,T)
+              hot,fh,p1=spectrum(H-field*D,D,T)
+              # Compare absolute binned strength; do not normalize away missing sum rule.
+              budget=4*N
+              redistributed=float(abs(hot-cold).sum()/2/budget)
+              conserved=bool(max(fc,fh)<=budget*(1+1e-8) and abs(fc-fh)<=.01*budget)
+              rows.append(dict(N=N,gap_eV=gap,coupling_eV=J,dipole_A=dip,temperature_K=T,field_V_m=float(field),cold_strength=fc,hot_strength=fh,ground_population=p0,redistributed_fraction=redistributed,target_ratio=redistributed/required,sum_rule_proxy=conserved,proxy=bool(conserved and redistributed>=required),cold_bins=cold.tolist(),hot_bins=hot.tolist()))
+          eligible=[r for r in rows if r['sum_rule_proxy']]
+          # Independent population benchmark: required strength per photon and domain size.
+          population=[]
+          flux=(10/300)/(1.98644586e-25/(550e-9))
+          for tau,A,fsite in itertools.product((1e-9,1e-6,1e-3,.01),(.001,.02),(1,4,16)):
+              strength=target/(flux*A*tau); sites=strength/fsite
+              population.append(dict(lifetime_s=tau,absorption=A,strength_per_photon=strength,minimum_sites=sites,domain_radius_m=float(np.sqrt(sites/(np.pi*(inventory/fsite)))),assumption='one absorbed photon affects one domain, full site oscillator redistribution, no overlap'))
+          summary=dict(count=len(rows),sum_rule_eligible=len(eligible),proxy_passes=sum(r['proxy'] for r in rows),best=max(eligible,key=lambda r:r['target_ratio']) if eligible else None,best_population=min(population,key=lambda r:r['minimum_sites']),required_fraction=required,qualified=0)
+          print('GS_V309',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,population=population,bins_eV=[str(v) for v in bins],limitations='Symmetric spin sector only, not full thermal Hilbert space; static field diagnostic not optical nonlinear response; four-electron directional sum budget assumed, not derived from complete microscopic Hamiltonian; binned spectral changes sensitive to bin edges; no optical scattering or simultaneous illumination.'),open('results/collective-electronic.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v309-collective-electronic
           path: results/
