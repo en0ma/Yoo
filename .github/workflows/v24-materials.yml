@@ -1,4 +1,4 @@
-name: V32.3 passive mode selectivity necessary bounds
+name: V32.4 finite coherence mode overlap and diffuse scene
 on:
   workflow_dispatch:
   pull_request:
@@ -3514,4 +3514,43 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v323-mode-selectivity
+          path: results/
+  finite_coherence_selectivity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/coherence.log
+          import numpy as np
+          import itertools,json
+          # Hypothetical Gaussian mode-overlap kernel, not a constitutive derivation.
+          # Gaussian angular spectra in transverse wavevector, incoherent averaging.
+          # Kernel exp(-L^2 |dq|^2/2), averaged over two 2D Gaussian spectra.
+          # Normalize cross response by pump self overlap, retaining self dilution.
+          rows=[]
+          for wl,L,coh,pumpdeg,sep in itertools.product((400.,550.,700.),np.geomspace(.1,10000,81),(.1,1.,10.,100.,1000.),(.01,.1,1.,5.),(0.,.1,.5,1.,2.,5.,10.,15.)):
+              k=2*np.pi/(wl*.001)
+              sp=k*np.deg2rad(pumpdeg)
+              sw=k*np.deg2rad(.1)
+              # Effective coherent interaction length bounded by assumed coherence.
+              le=min(L,coh)
+              self_overlap=1/(1+2*le**2*sp**2)
+              den=1+le**2*(sp**2+sw**2)
+              dq=k*np.sin(np.deg2rad(sep))
+              cross=np.exp(-le**2*dq**2/(2*den))/den
+              ratio=cross/self_overlap
+              rows.append(dict(wavelength_nm=wl,domain_um=float(L),coherence_um=coh,pump_sigma_deg=pumpdeg,separation_deg=sep,self_overlap=float(self_overlap),cross_self=float(ratio),proxy=bool(ratio<=.06246722569464212 and self_overlap>=.5)))
+          passes=[r for r in rows if r['proxy']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),same_direction_passes=sum(r['separation_deg']==0 for r in passes),best_by_separation={str(s):min((r for r in passes if r['separation_deg']==s),key=lambda r:r['domain_um'],default=None) for s in (0.,.1,.5,1.,2.,5.,10.,15.)},qualified=0)
+          print('GS_V324',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Hypothetical diagonal Gaussian mode kernel; paraxial angular spectra, normal pump direction, fixed weak angular width, phenomenological coherence cap. No microscopic origin, nonlinear strength, actual scattering or energy conservation established. Same direction with unequal spectral widths is not identical mode.'),open('results/coherence.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v324-finite-coherence
           path: results/
