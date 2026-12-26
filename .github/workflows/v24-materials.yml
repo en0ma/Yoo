@@ -1,4 +1,4 @@
-name: V25.6 diffraction concentration and material requirements
+name: V26.0 nonlinear resonator coupled mode feasibility
 on:
   workflow_dispatch:
   pull_request:
@@ -401,4 +401,54 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v256-physical
+          path: results/
+  resonator:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/resonator.log
+          import numpy as np,itertools,json
+          from scipy.constants import c,epsilon_0
+          # Symmetric two-port side-coupled resonance on transparent background.
+          # t=1-gamma_e/(gamma-i Delta), r=t-1; gamma is amplitude decay.
+          # Kerr shift g U with optimistic uniform mode volume.
+          # Solve all real nonnegative steady-state roots, report local stability.
+          rows=[]
+          for wl,Q,Vscale,chi3,loss,lux,D,det in itertools.product((450e-9,550e-9,650e-9),(10.,100.,1e4,1e6),(.1,1.,10.),(1e-22,1e-18,1e-14,1e-10),(0.,.01,.1),(10.,1000.),(10e-6,1e-3),(3.,10.)):
+              omega=2*np.pi*c/wl; gamma=omega/(2*Q); ge=gamma*(1-loss)
+              V=Vscale*wl**3
+              # Uniform vacuum-like mode normalization, n=1, optimistic overlap.
+              g=3*omega*chi3/(4*epsilon_0*V)
+              Pin=lux/300*np.pi*(D/2)**2
+              drive=g*ge*Pin/gamma**3
+              # x=g U/gamma, x[1+(det-x)^2]=drive.
+              roots=np.roots([1,-2*det,1+det*det,-drive])
+              states=[]
+              for z in roots:
+                  if abs(z.imag)>1e-7*max(1,abs(z.real)) or z.real<0: continue
+                  x=float(z.real); delta=det-x
+                  r=-(1-loss)/(1-1j*delta); t=1+r
+                  R=float(abs(r)**2); T=float(abs(t)**2); A=1-R-T
+                  assert A>=-1e-10
+                  stable=1+det*det-4*det*x+3*x*x>0
+                  states.append(dict(x=x,R=R,T=T,A=A,stable=bool(stable)))
+              weakT=abs(1-(1-loss)/(1-1j*det))**2
+              # Follow low-energy branch; do not count inaccessible upper branch.
+              low=min(states,key=lambda s:s['x']) if states else None
+              ok=bool(low and low['stable'] and low['R']>=.5 and low['A']<=.02 and weakT>=.95)
+              rows.append(dict(wavelength_nm=wl*1e9,Q=Q,mode_volume_lambda3=Vscale,bulk_chi3=chi3,loss_fraction=loss,lux=lux,aperture_um=D*1e6,detuning_linewidths=det,drive=float(drive),weak_T=float(weakT),linewidth_nm=wl*1e9/Q,lifetime_s=1/(2*gamma),states=states,low_branch=low,proxy_pass=ok))
+          passes=[r for r in rows if r['proxy_pass']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),passes10lux=sum(r['lux']==10 for r in passes),best=min(passes,key=lambda r:r['bulk_chi3'],default=None),qualified=0)
+          print('GS_V260',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Ideal single resonance temporal coupled-mode theory; all aperture power coupled to one mode, optimistic uniform vacuum-like mode volume and Kerr coefficient. Local steady-state stability only, no sweep dynamics, broadband response, weak simultaneous signal or physical coupling design. Weak T is zero-power limit.'),open('results/resonator.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v260-resonator
           path: results/
