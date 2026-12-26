@@ -1,4 +1,4 @@
-name: V28.4 cooperative critical correlation and thermal noise audit
+name: V28.5 fixed interaction thermal robustness and critical domain audit
 on:
   workflow_dispatch:
   pull_request:
@@ -1579,4 +1579,40 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v284-critical
+          path: results/
+  fixed_critical:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/fixed.log
+          import math,itertools,json
+          kb=8.617333262e-5; Kc=.5*math.log(1+math.sqrt(2)); N=1.3e20
+          temps=[253.15+5*i for i in range(22)]
+          rows=[]
+          for Tc,a,L,nd,U in itertools.product((100.,200.,250.,253.,253.149,253.149999,298.15,358.149),(.1e-9,.3e-9,1e-9),(10e-6,100e-6,1e-3),(15,100),(.1,1.,10.)):
+              J=Kc*kb*Tc; M=math.pi*L*L*N
+              samples=[]
+              for T in temps:
+                  if T<=Tc:
+                      samples.append(dict(T_K=T,disordered=False,proxy=False))
+                      continue
+                  K=J/(kb*T)
+                  xi=a/(-2*K-math.log(math.tanh(K)))
+                  chi=max(1.,min(xi/a,L/a)**1.75)
+                  sd=math.sqrt(chi/M); response=chi*U*nd/(M*kb*T)
+                  samples.append(dict(T_K=T,disordered=True,xi_m=xi,order_sd=sd,linear_shift=response,proxy=bool(xi>=L and sd<=.05 and .01<=response<=.1)))
+              valid=[s for s in samples if s['disordered']]
+              rows.append(dict(Tc_K=Tc,J_eV=J,pitch_m=a,radius_m=L,excitations=nd,U_eV=U,temperature_passes=sum(s['proxy'] for s in samples),all_temperatures=all(s['proxy'] for s in samples),min_xi_m=min((s['xi_m'] for s in valid),default=0),min_linear_shift=min((s['linear_shift'] for s in valid),default=0),samples=samples))
+          summary=dict(count=len(rows),temperature_samples=len(temps),full_range_passes=sum(r['all_temperatures'] for r in rows),best=max(rows,key=lambda r:(r['temperature_passes'],r['min_xi_m'])),qualified=0)
+          print('GS_V285',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Fixed J square Ising disordered branch only. Below critical point not evaluated. Susceptibility amplitude assumed, 1 percent order shift illustrative, no optical mapping. Temperature grid is sampled not continuous. No material qualification.'),open('results/fixed.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v285-fixed-critical
           path: results/
