@@ -1,4 +1,4 @@
-name: V31.8 detailed balance photon limited domain kinetics
+name: V31.9 continuous kinetic feasibility bounds
 on:
   workflow_dispatch:
   pull_request:
@@ -3298,4 +3298,46 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v318-detailed-balance
+          path: results/
+  continuous_kinetic_bound:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/bound.log
+          import numpy as np
+          import itertools,json
+          kb=8.617333262e-5; e=1.602176634e-19
+          inventory=6.566072039856357e21; target=3.013427677836008e21/inventory
+          flux=(10/300)/((1239.841984/550)*e)
+          # Necessary bounds with unit photon yield and zero dark activation.
+          # x=bright arrival/down rate. Cold occupation caps x at 100/99.
+          r=.01; xmax=.01/(.99*r)
+          aa=target*r; bb=target*(1+r)-(1-r)
+          xmin=2*target/(-bb+np.sqrt(bb*bb-4*aa*target))
+          # Temperature-independent photon rate implies down rate ratio
+          # cannot exceed xmax/xmin over the entire temperature range.
+          Tmin=253.15; Tmax=358.15
+          reverse_max=kb*np.log(xmax/xmin)/(1/Tmin-1/Tmax)
+          rows=[]
+          for A,nu,Brev in itertools.product((.001,.01,.02),(1e3,1e6,1e9,1e12,1e13),np.linspace(0,.3,301)):
+              downcold=nu*np.exp(-Brev/(kb*Tmin))
+              downhot=nu*np.exp(-Brev/(kb*Tmax))
+              arrival_min=max(xmin*downhot,np.log(10)/.01-downcold,(np.log(10)/.1-downcold)/r,0)
+              arrival_max=xmax*downcold
+              F=arrival_min*inventory/(flux*A)
+              rows.append(dict(absorption=A,attempt_s=nu,reverse_barrier_eV=float(Brev),arrival_min_s=float(arrival_min),arrival_max_s=float(arrival_max),minimum_domain_strength=float(F),proxy=bool(arrival_min<=arrival_max)))
+          passes=[r for r in rows if r['proxy']]
+          summary=dict(count=len(rows),x_min=float(xmin),x_max=xmax,reverse_barrier_max_eV=float(reverse_max),proxy_passes=len(passes),best=min(passes,key=lambda r:r['minimum_domain_strength']) if passes else None,qualified=0)
+          print('GS_V319',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Optimistic zero dark activation, temperature independent unit photon yield, constant absorption, Arrhenius recovery and independent binary domains. Reverse barrier bound applies only to this restricted model; temperature dependent yield may change it. No optical or microscopic qualification.'),open('results/bound.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v319-kinetic-bound
           path: results/
