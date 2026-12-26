@@ -1,4 +1,4 @@
-name: V24.3.2 fixed-nuclei response and architecture feasibility
+name: V24.3.2a passivated fragment SCF recovery
 on:
   workflow_dispatch:
   pull_request:
@@ -48,12 +48,9 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        candidate: [GS835-02, GS835-11, GS835-23, GS835-14]
+        candidate: [GS835-02, GS835-11]
         axis: [0, 1]
         repeat: [1]
-        include:
-          - {candidate: GS835-11, axis: 0, repeat: 2}
-          - {candidate: GS835-02, axis: 0, repeat: 2}
     env:
       OMP_NUM_THREADS: '2'
       OPENBLAS_NUM_THREADS: '2'
@@ -83,17 +80,55 @@ jobs:
           a=read('prior/relaxed.xyz')
           axis=int(os.environ['AXIS']); rep=int(os.environ['REPEAT'])
           # Finite open-boundary fragment cut from periodic geometry.
-          # No edge passivation: diagnostic only, never a periodic bulk result.
+          # Hydrogen edge passivation below; diagnostic only, never a periodic bulk result.
           a.wrap()
           reps=[1,1,1]; reps[axis]=rep
           a=a.repeat(reps)
+          # Cap missing in-plane nearest-neighbour bonds using periodic images.
+          from ase import Atom
+          from ase.neighborlist import neighbor_list
+          a.pbc=(True,True,False)
+          i,j,S=neighbor_list('ijS',a,1.85)
+          caps=[]
+          for u,v,s in zip(i,j,S):
+              if not np.any(s): continue
+              vec=a.positions[v]+s@a.cell.array-a.positions[u]
+              if abs(vec[2])>0.8: continue
+              length={'B':1.19,'N':1.02,'C':1.09}[a[u].symbol]
+              caps.append(a.positions[u]+length*vec/np.linalg.norm(vec))
+          for p in caps: a.append(Atom('H',p))
+          a.pbc=False
+          print('GS_PASSIVATION',json.dumps(dict(hydrogen_caps=len(caps),formula=a.get_chemical_formula())),flush=True)
+          if sum(a.numbers)%2: raise RuntimeError('Odd electron count after passivation; open-shell treatment required')
+          distances=a.get_all_distances()
+          np.fill_diagonal(distances,np.inf)
+          if distances.min()<0.65: raise RuntimeError('Overlapping atoms after passivation')
           pos=a.positions-a.positions.mean(axis=0)
           mol=gto.M(atom=list(zip(a.get_chemical_symbols(),pos.tolist())),unit='Angstrom',basis='def2-svp',verbose=4,max_memory=2500)
           mf=dft.RKS(mol).density_fit(); mf.xc='pbe'; mf.grids.level=3
           mf.conv_tol=1e-11; mf.conv_tol_grad=1e-7; mf.max_cycle=150
           h0=mf.get_hcore(); dip=mol.intor_symmetric('int1e_r',comp=3)[axis]
-          mf.kernel()
-          if not mf.converged: raise RuntimeError('Zero-field SCF failed')
+          def converge(dm=None):
+              mf.level_shift=.4; mf.damp=.25; mf.max_cycle=80
+              mf.kernel(dm0=dm)
+              if not mf.converged:
+                  mf.level_shift=.7; mf.damp=.4
+                  mf.kernel(dm0=mf.make_rdm1())
+              if not mf.converged:
+                  solver=mf.newton()
+                  solver.max_cycle=50
+                  solver.kernel(mf.mo_coeff,mf.mo_occ)
+                  if solver.converged:
+                      mf.mo_coeff=solver.mo_coeff; mf.mo_occ=solver.mo_occ
+                      mf.mo_energy=solver.mo_energy; mf.e_tot=solver.e_tot
+                      mf.converged=True
+              if not mf.converged: raise RuntimeError('SCF recovery failed')
+              dm=mf.make_rdm1()
+              mf.level_shift=0; mf.damp=0; mf.max_cycle=80
+              mf.kernel(dm0=dm)
+              if not mf.converged: raise RuntimeError('Unshifted SCF verification failed')
+              return mf.e_tot
+          converge()
           dm0=mf.make_rdm1()
           gap=float((mf.mo_energy[mf.mo_occ==0].min()-mf.mo_energy[mf.mo_occ>0].max())*27.211386)
           # Electronic energy derivative: H=H0+F*r, mu=-dE/dF.
@@ -102,12 +137,7 @@ jobs:
           rows=[]
           for f in fields:
               mf.get_hcore=lambda *args,f=f: h0+f*dip
-              energy=mf.kernel(dm0=dm0)
-              if not mf.converged:
-                  mf.level_shift=.3; mf.damp=.2
-                  energy=mf.kernel(dm0=dm0)
-                  mf.level_shift=0; mf.damp=0
-              if not mf.converged: raise RuntimeError('Finite-field SCF failed')
+              energy=converge(dm0)
               dm=mf.make_rdm1()
               mu=float(-np.einsum('ij,ji',dm,dip)+np.dot(mol.atom_charges(),mol.atom_coords()[:,axis]))
               rows.append(dict(field_au=float(f),energy_Ha=float(energy),dipole_au=mu))
@@ -127,7 +157,7 @@ jobs:
               eps0=8.8541878128e-12; au_dip=1.602176634e-19*5.29177210903e-11; au_field=5.14220674763e11
               chi3=gamma*au_dip/(6*eps0*area*au_field**3)
               fits.append(dict(limit_au=limit,alpha_au=float(alpha),gamma_au=float(gamma),static_sheet_proxy_m3_V2=float(chi3),fit_residual_au=float(np.linalg.norm(X@coef-odd))))
-          r=dict(candidate=os.environ['CANDIDATE'],axis=axis,repeat=rep,atoms=len(a),gap_eV=gap,method='Unpassivated finite fragment PBE/def2-SVP fixed nuclei; static response only; edge and size artifacts possible',fits=fits)
+          r=dict(candidate=os.environ['CANDIDATE'],axis=axis,repeat=rep,atoms=len(a),gap_eV=gap,method='Hydrogen-passivated finite fragment PBE/def2-SVP fixed nuclei; static response only; edge and size artifacts possible',fits=fits)
           print('GS_STATIC',json.dumps(r),flush=True)
           json.dump(dict(summary=r,fields=rows),open('results/static.json','w'),indent=2)
           PY
