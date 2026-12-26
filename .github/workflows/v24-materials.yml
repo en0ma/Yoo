@@ -1,4 +1,4 @@
-name: V24.3.2b geometry-gated finite-field diagnostics
+name: V24.4.1 inverse mechanism feasibility
 on:
   workflow_dispatch:
   pull_request:
@@ -41,195 +41,14 @@ jobs:
         with:
           name: nonlinear-targets
           path: results/
-  geometry:
+  mechanism:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        candidate: [GS835-02, GS835-11]
-    steps:
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - run: pip install 'ase==3.24.0' 'numpy<2' scipy
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 51754655025
-          name: ${{ matrix.candidate }}
-          path: prior
-      - run: |
-          set -o pipefail
-          mkdir -p results
-          python -u - <<'PY' | tee results/geometry.log
-          import numpy as np,json
-          from ase import Atom
-          from ase.io import read,write
-          from ase.neighborlist import neighbor_list
-          from scipy.spatial.distance import cdist
-          from scipy.optimize import minimize
-          base=read('prior/relaxed.xyz')
-          base.pbc=(True,True,False)
-          frac=base.get_scaled_positions(wrap=False)
-          cell=base.cell.array.copy()
-          best=None
-          # Search alternative periodic cuts; never silently discard a missing bond.
-          for dx in np.arange(12)/12:
-              for dy in np.arange(12)/12:
-                  a=base.copy()
-                  f=frac.copy()
-                  f[:,:2]=(f[:,:2]+[dx,dy])%1
-                  a.set_scaled_positions(f)
-                  i,j,S=neighbor_list('ijS',a,1.85)
-                  caps=[]; parents=[]
-                  for u,v,s in zip(i,j,S):
-                      if not np.any(s): continue
-                      vec=a.positions[v]+s@cell-a.positions[u]
-                      if abs(vec[2])>0.8: continue
-                      length={'B':1.19,'N':1.02,'C':1.09}[a[u].symbol]
-                      caps.append(a.positions[u]+length*vec/np.linalg.norm(vec))
-                      parents.append(int(u))
-                  if not caps or (sum(a.numbers)+len(caps))%2: continue
-                  p=np.array(caps); core=a.positions.copy()
-                  d=cdist(p,core); d[np.arange(len(p)),parents]=np.inf
-                  hh=cdist(p,p); np.fill_diagonal(hh,np.inf)
-                  score=min(d.min(),hh.min())
-                  if best is None or score>best[0]:
-                      best=(score,a,p,np.array(parents),[float(dx),float(dy)])
-          if best is None: raise RuntimeError('No even-electron terminated cut')
-          score,a,p,parents,offset=best
-          core=a.positions.copy()
-          lengths=np.linalg.norm(p-core[parents],axis=1)
-          def objective(x):
-              q=x.reshape(-1,3)
-              d=cdist(q,core); d[np.arange(len(q)),parents]=10
-              hh=cdist(q,q); np.fill_diagonal(hh,10)
-              bond=np.linalg.norm(q-core[parents],axis=1)-lengths
-              return 100*np.sum(bond**2)+20*np.sum(np.maximum(1.05-d,0)**2)+10*np.sum(np.maximum(1.0-hh,0)**2)+.2*np.sum((q-p)**2)
-          opt=minimize(objective,p.ravel(),method='L-BFGS-B',options={'maxiter':500})
-          q=opt.x.reshape(-1,3)
-          for xyz in q: a.append(Atom('H',xyz))
-          a.pbc=False
-          d=a.get_all_distances(); np.fill_diagonal(d,np.inf)
-          u,v=np.unravel_index(d.argmin(),d.shape)
-          bond_error=float(np.max(abs(np.linalg.norm(q-core[parents],axis=1)-lengths)))
-          rec=dict(offset=offset,caps=len(q),formula=a.get_chemical_formula(),initial_min_nonparent_A=float(score),min_distance_A=float(d.min()),closest_pair=[int(u),int(v)],closest_species=[a[u].symbol,a[v].symbol],max_cap_bond_error_A=bond_error,optimizer_success=bool(opt.success))
-          print('GS_GEOMETRY',json.dumps(rec),flush=True)
-          json.dump(rec,open('results/geometry.json','w'),indent=2)
-          write('results/fragment.extxyz',a)
-          if not opt.success or d.min()<0.8 or bond_error>.12: raise RuntimeError('Geometry gate failed')
-          # Verify nonparent contacts separately, not merely global minimum.
-          nonparent=cdist(q,core); nonparent[np.arange(len(q)),parents]=np.inf
-          if nonparent.min()<0.9: raise RuntimeError('Cap nonparent contact gate failed')
-          PY
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: geometry-${{ matrix.candidate }}
-          path: results/
-  static_response:
-    needs: geometry
-    runs-on: ubuntu-latest
-    timeout-minutes: 350
-    strategy:
-      fail-fast: false
-      max-parallel: 6
-      matrix:
-        candidate: [GS835-02, GS835-11]
-        axis: [0, 1]
-        repeat: [1]
+        model: [collective, resonance, selectivity]
     env:
-      OMP_NUM_THREADS: '2'
-      OPENBLAS_NUM_THREADS: '2'
-      MKL_NUM_THREADS: '2'
-      CANDIDATE: ${{ matrix.candidate }}
-      AXIS: ${{ matrix.axis }}
-      REPEAT: ${{ matrix.repeat }}
-    steps:
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - run: pip install 'ase==3.24.0' 'numpy<2' 'pyscf==2.8.0' scipy
-      - uses: actions/download-artifact@v4
-        with:
-          name: geometry-${{ matrix.candidate }}
-          path: geometry
-      - run: |
-          set -o pipefail
-          mkdir -p results
-          python -u - <<'PY' | tee results/static.log
-          import os,json,numpy as np
-          from ase.io import read
-          from pyscf import gto,dft,lib
-          lib.num_threads(2)
-          from ase.io import read
-          a=read('geometry/fragment.extxyz')
-          axis=int(os.environ['AXIS']); rep=1
-          pos=a.positions-a.positions.mean(axis=0)
-          mol=gto.M(atom=list(zip(a.get_chemical_symbols(),pos.tolist())),unit='Angstrom',basis='def2-svp',verbose=4,max_memory=2500)
-          mf=dft.RKS(mol).density_fit(); mf.xc='pbe'; mf.grids.level=3
-          mf.conv_tol=1e-11; mf.conv_tol_grad=1e-7; mf.max_cycle=150
-          h0=mf.get_hcore(); dip=mol.intor_symmetric('int1e_r',comp=3)[axis]
-          def converge(dm=None):
-              mf.level_shift=.4; mf.damp=.25; mf.max_cycle=80
-              mf.kernel(dm0=dm)
-              if not mf.converged:
-                  mf.level_shift=.7; mf.damp=.4
-                  mf.kernel(dm0=mf.make_rdm1())
-              if not mf.converged:
-                  solver=mf.newton()
-                  solver.max_cycle=50
-                  solver.kernel(mf.mo_coeff,mf.mo_occ)
-                  if solver.converged:
-                      mf.mo_coeff=solver.mo_coeff; mf.mo_occ=solver.mo_occ
-                      mf.mo_energy=solver.mo_energy; mf.e_tot=solver.e_tot
-                      mf.converged=True
-              if not mf.converged: raise RuntimeError('SCF recovery failed')
-              dm=mf.make_rdm1()
-              mf.level_shift=0; mf.damp=0; mf.max_cycle=80
-              mf.kernel(dm0=dm)
-              if not mf.converged: raise RuntimeError('Unshifted SCF verification failed')
-              return mf.e_tot
-          converge()
-          dm0=mf.make_rdm1()
-          gap=float((mf.mo_energy[mf.mo_occ==0].min()-mf.mo_energy[mf.mo_occ>0].max())*27.211386)
-          # Electronic energy derivative: H=H0+F*r, mu=-dE/dF.
-          # Fixed nuclei contribute only a linear term to total energy.
-          fields=np.array([0.,.00025,-.00025,.0005,-.0005,.001,-.001,.002,-.002])
-          rows=[]
-          for f in fields:
-              mf.get_hcore=lambda *args,f=f: h0+f*dip
-              energy=converge(dm0)
-              dm=mf.make_rdm1()
-              mu=float(-np.einsum('ij,ji',dm,dip)+np.dot(mol.atom_charges(),mol.atom_coords()[:,axis]))
-              rows.append(dict(field_au=float(f),energy_Ha=float(energy),dipole_au=mu))
-              print('GS_FIELD',json.dumps(rows[-1]),flush=True)
-          fits=[]
-          # Odd part cancels permanent dipole and even-order response.
-          for limit in (.001,.002):
-              positive=np.array([f for f in fields if 0<f<=limit])
-              lookup={r['field_au']:r['dipole_au'] for r in rows}
-              odd=np.array([(lookup[f]-lookup[-f])/2 for f in positive])
-              scale=limit
-              X=np.column_stack([positive/scale,(positive/scale)**3])
-              coef=np.linalg.lstsq(X,odd,rcond=None)[0]
-              alpha=coef[0]/scale; gamma=6*coef[1]/scale**3
-              # p=alpha F+gamma F^3/6; sheet P=p/area.
-              area=np.linalg.norm(np.cross(a.cell.array[0],a.cell.array[1]))*1e-20
-              eps0=8.8541878128e-12; au_dip=1.602176634e-19*5.29177210903e-11; au_field=5.14220674763e11
-              chi3=gamma*au_dip/(6*eps0*area*au_field**3)
-              fits.append(dict(limit_au=limit,alpha_au=float(alpha),gamma_au=float(gamma),static_sheet_proxy_m3_V2=float(chi3),fit_residual_au=float(np.linalg.norm(X@coef-odd))))
-          r=dict(candidate=os.environ['CANDIDATE'],axis=axis,repeat=rep,atoms=len(a),gap_eV=gap,method='Hydrogen-passivated finite fragment PBE/def2-SVP fixed nuclei; static response only; edge and size artifacts possible',fits=fits)
-          print('GS_STATIC',json.dumps(r),flush=True)
-          json.dump(dict(summary=r,fields=rows),open('results/static.json','w'),indent=2)
-          PY
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: static-${{ matrix.candidate }}-a${{ matrix.axis }}-r${{ matrix.repeat }}
-          path: results/
-  architecture:
-    runs-on: ubuntu-latest
+      MODEL: ${{ matrix.model }}
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -237,29 +56,55 @@ jobs:
       - run: |
           set -o pipefail
           mkdir -p results
-          python -u - <<'PY' | tee results/architecture.log
-          import json,math
-          target=1.858840991021433e-8
+          python -u - <<'PY' | tee results/mechanism.log
+          import os,math,json,itertools
+          model=os.environ['MODEL']
+          c=299792458.; eps=8.8541878128e-12; hbar=1.054571817e-34
+          e=1.602176634e-19; kB=1.380649e-23
+          lam=550e-9; k=2*math.pi/lam; I=10/300
+          target=2/(k*.75*(I/(eps*c)))
           rows=[]
-          # Optimistic perturbative reciprocal mode overlap scales as |E/Einc|^4.
-          # Not a realizable device prediction; ignores loss and bandwidth.
-          for chi in (1e-22,1e-20,1e-18,1e-16,1e-14):
-              for layers in (1,10,100,1000):
-                  g=(target/(chi*layers))**.25
-                  rows.append(dict(sheet_chi3=chi,layers=layers,required_field_amplitude_enhancement=g,required_intensity_enhancement=g*g))
-          # Scalar instantaneous cubic response to two distinct frequencies:
-          # weak probe sees cross-phase coefficient 2x pump self-phase coefficient.
-          # Same spatial mode, polarization and nondispersive chi3 only.
-          cross=[]
-          for R in (.1,.25,.5):
-              q=2*math.sqrt(R/(1-R))
-              probe_R=(2*q)**2/(4+(2*q)**2)
-              cross.append(dict(pump_R=R,weak_probe_R=probe_R,weak_probe_T=1-probe_R))
-          print('GS_ENHANCEMENT',json.dumps(rows))
-          print('GS_CROSS_PHASE',json.dumps(cross))
-          json.dump(dict(enhancement=rows,cross_phase=cross,limitations='Idealized scalar co-polarized same-mode instantaneous response; not universal for angularly selective or dispersive structures'),open('results/architecture.json','w'),indent=2)
+          if model=='collective':
+              # Optimistic lossless two-level ground-state static polarization:
+              # p = 2*d^2*F/sqrt(gap^2+4*d^2*F^2).
+              # cubic magnitude = 4*d^4/gap^3. Independent domains, no optical resonance.
+              for density,gap,dipole,N in itertools.product((1e17,1e18,1e19),(0.01,.1,1.,3.),(.1,1.,10.),(1,10,100,1000)):
+                  # Hypothetical fully coherent domain: dipole N*d, density/n.
+                  # This scaling is a deliberately optimistic assumption, not a sum-rule bound.
+                  d=dipole*e*1e-10*N; de=gap*e
+                  n=density/N
+                  chi=4*n*d**4/(eps*de**3)
+                  field=math.sqrt(I/(eps*c))
+                  rows.append(dict(site_density_m2=density,gap_eV=gap,site_dipole_eA=dipole,coherent_sites=N,static_chi3_m3_V2=chi,ratio=chi/target,perturbation=2*d*field/de,thermal_gap_ratio=de/(kB*358.15),linear_sheet_chi_m=2*n*d*d/(eps*de)))
+              # Do not treat static response or hypothetical coherent scaling as optical qualification.
+              best=max(rows,key=lambda r:r['ratio'])
+              print('GS_COLLECTIVE',json.dumps(dict(count=len(rows),best=best,perturbative_thermal_subset=sum(r['perturbation']<.1 and r['thermal_gap_ratio']>=10 for r in rows))))
+          elif model=='resonance':
+              # Single-mode temporal coupled-mode model, optimistic one-port critical coupling.
+              # U/P=2/kappa on resonance at critical coupling; U=eps*E_peak^2*V/2.
+              # Here V=A*t_eff, P=I*A. This is a stored-field diagnostic, not a transparent device.
+              omega=2*math.pi*c/lam
+              for Q,t,chi,layers in itertools.product((10,100,1000,1e4,1e6,1e8),(1e-9,1e-8,1e-7,1e-6),(2.293e-31,1e-24,1e-18,1e-14),(1,100,1000)):
+                  lifetime=Q/omega
+                  g2=2*c*lifetime/t
+                  # Optimistic reciprocal perturbative overlap; not valid at large detuning.
+                  ratio=chi*layers*g2*g2/target
+                  rows.append(dict(Q=Q,effective_thickness_m=t,sheet_chi3=chi,layers=layers,field_intensity_enhancement=g2,optimistic_target_ratio=ratio,linewidth_nm=550/Q,energy_lifetime_s=lifetime,visible_band_fraction=min(1,550/Q/300)))
+              print('GS_RESONANCE',json.dumps(dict(count=len(rows),best=max(rows,key=lambda r:r['optimistic_target_ratio']),broadband_single_mode_passes=sum(r['optimistic_target_ratio']>=1 and r['linewidth_nm']>=300 for r in rows))))
+          else:
+              # Effective pump-induced sheet response; probe coupling is independent design variable.
+              # Probe frequency factor assumes equal wavelengths; neglects mixing and diffraction.
+              for R,Tmin in itertools.product((.1,.25,.5),(.95,.98,.99)):
+                  q=2*math.sqrt(R/(1-R))
+                  maxcross=2*math.sqrt((1-Tmin)/Tmin)/q
+                  for cross in (0,.01,.03,.1,.2,.5,1,2):
+                      T=4/(4+(cross*q)**2)
+                      rows.append(dict(pump_R=R,required_probe_T=Tmin,cross_to_self=cross,probe_T=T,max_cross_to_self=maxcross,pass_selectivity=T>=Tmin))
+              assert abs(4/(4+(2*2)**2)-.2)<1e-12
+              print('GS_SELECTIVITY',json.dumps(dict(count=len(rows),target_cases=[r for r in rows if r['pump_R']==.5 and r['required_probe_T']==.95])))
+          json.dump(dict(model=model,target_sheet_chi3=target,rows=rows),open('results/mechanism.json','w'),indent=2)
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: architecture-feasibility
+          name: mechanism-${{ matrix.model }}
           path: results/
