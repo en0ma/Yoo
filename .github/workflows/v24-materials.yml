@@ -1,4 +1,4 @@
-name: V32.8 compensated interaction kinetic stability
+name: V32.9 broadband angular minimax compensated interaction
 on:
   workflow_dispatch:
   pull_request:
@@ -3712,4 +3712,48 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v328-compensated-stability
+          path: results/
+  compensated_angular_minimax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/minimax.log
+          import numpy as np
+          from scipy.optimize import differential_evolution
+          import json
+          limit=.06246722569464212
+          rows=[]
+          # For normal pump incidence, q spans a continuous interval
+          # as wavelength and probe separation vary. kappa=1 ensures
+          # epsilon+2V >= 2(1-comp) using exp(-x*x/2)>=1-x*x/2.
+          for amin in (.1,.5,1.,2.,5.,10.,15.):
+              for amax in (15.,30.,75.):
+                  qlo=2*np.pi/.7*np.sin(np.deg2rad(amin))
+                  qhi=2*np.pi/.4*np.sin(np.deg2rad(amax))
+                  q=np.geomspace(qlo,qhi,501)
+                  def evaluate(p,q):
+                      L,short=np.exp(p[:2]); comp=p[2]
+                      x=L*q
+                      return np.abs(1+(np.exp(-.5*x*x)-comp*np.exp(-.5*(short*x)**2))/(1-comp))
+                  def objective(p):
+                      return float(np.max(evaluate(p,q)))
+                  opt=differential_evolution(objective,[(np.log(.1),np.log(1000)),(np.log(.0001),np.log(.3)),(.1,.9)],seed=42,maxiter=180,popsize=12,tol=1e-8)
+                  L,short=np.exp(opt.x[:2]); comp=opt.x[2]
+                  fine=np.geomspace(qlo,qhi,20001)
+                  worst=float(np.max(evaluate(opt.x,fine)))
+                  rows.append(dict(min_separation_deg=amin,max_separation_deg=amax,long_um=float(L),short_um=float(L*short),scale_ratio=float(short),compensation=float(comp),self_coefficient=float(1-comp),kappa=1.,worst_cross_self=worst,optimizer_success=bool(opt.success),proxy=bool(worst<=limit)))
+          passes=[r for r in rows if r['proxy']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),best_small_angle=min(passes,key=lambda r:(r['min_separation_deg'],-r['max_separation_deg']),default=None),rows=rows,qualified=0)
+          print('GS_V329',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,limitations='Normal pump, distinct coherent plane waves, scalar effective density interaction, sampled minimax optimization not global proof. Kappa fixed at sufficient dimensionless linear stability value. No absolute strength, microscopic mapping, finite angular width or same-mode selectivity. Short/long length ratio allowed down to 1e-4 as an exploratory assumption.'),open('results/minimax.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v329-angular-minimax
           path: results/
