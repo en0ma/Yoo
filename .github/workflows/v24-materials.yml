@@ -1,4 +1,4 @@
-name: V24.4.4 multiscale coupled dipole feasibility
+name: V24.5.1 cooperative threshold thermodynamic feasibility
 on:
   workflow_dispatch:
   pull_request:
@@ -41,14 +41,14 @@ jobs:
         with:
           name: nonlinear-targets
           path: results/
-  multiscale:
+  cooperative:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        wavelength: [450, 550, 650]
+        temperature: [253.15, 298.15, 358.15]
     env:
-      WAVELENGTH: ${{ matrix.wavelength }}
+      TEMPERATURE: ${{ matrix.temperature }}
       OPENBLAS_NUM_THREADS: '1'
     steps:
       - uses: actions/setup-python@v5
@@ -58,58 +58,55 @@ jobs:
       - run: |
           set -o pipefail
           mkdir -p results
-          python -u - <<'PY' | tee results/multiscale.log
+          python -u - <<'PY' | tee results/cooperative.log
           import numpy as np, itertools, json, os
-          from scipy.linalg import solve
-          lam=float(os.environ['WAVELENGTH'])*1e-9
-          k=2*np.pi/lam; eps=8.8541878128e-12; c=299792458.
-          I=10/300; E=np.sqrt(2*I/(eps*c))
-          target=2/(k*.75*(I/(eps*c)))
-          rng=np.random.default_rng(442)
+          from scipy.special import gammaln, softmax
+          from scipy.linalg import eigh_tridiagonal
+          T=float(os.environ['TEMPERATURE'])
+          kb=1.380649e-23; e=1.602176634e-19; eps=8.8541878128e-12; c=299792458.
+          I=10/300; weak=I/100
           rows=[]
-          # Transverse electric point dipoles along a 1D chain in vacuum.
-          # p/eps = alpha*E_local; outgoing Green function with radiation reaction.
-          # Local cubic perturbation is a phenomenological building block, not atomistic.
-          for N,pitch,det,loss,disorder,coherence in itertools.product((8,32,128),(10e-9,100e-9,300e-9),(-2.,0.,2.),(.01,.1),(0.,.05),(1.,10.)):
-              x=np.arange(N)*pitch
-              dist=abs(x[:,None]-x[None,:]); mask=dist>0
-              G=np.zeros((N,N),complex); r=dist[mask]
-              G[mask]=np.exp(1j*k*r)/(4*np.pi)*(k*k/r+1j*k/r**2-1/r**3)
-              # Positive additional damping represents finite coherence phenomenologically.
-              # Do not truncate the radiative Green function (would risk nonpassivity).
-              inv=(k**3/(6*np.pi))*(det+disorder*rng.standard_normal(N)-1j*(1+loss+1/coherence))
-              M=np.diag(inv)-G
-              a=np.ones(N,complex)
-              p=solve(M,a); local=inv*p
-              ext=k*np.imag(np.vdot(a,p))
-              # Radiation matrix includes self radiation; material loss is nonnegative.
-              rad=np.imag(G)+np.eye(N)*k**3/(6*np.pi)
-              scat=k*np.real(np.vdot(p,rad@p))
-              absorb=k*np.sum((-inv.imag-k**3/(6*np.pi))*abs(p)**2)
-              assert abs(ext-scat-absorb)<1e-8*max(abs(ext),1e-30)
-              assert min(ext,scat,absorb)>=-1e-25
-              # Independent site local Kerr source, propagated through same Green operator.
-              # Effective modal overlap normalized to independent dipoles.
-              selfterm=np.sum(abs(local)**4)
-              for angle in (0,.1,1,5,45):
-                  b=np.exp(1j*k*x*np.sin(np.deg2rad(angle)))
-                  probe=inv*solve(M,b)
-                  cross=2*np.sum(abs(local)**2*abs(probe)**2)/max(selfterm,1e-300)
-                  enhancement=selfterm/N
-                  # Optimistic sheet benchmark using previous strongest transparent dynamic magnitude.
-                  chi=5.120116599690257e-26
-                  ratio=chi*enhancement/target
-                  rows.append(dict(N=N,pitch_nm=pitch*1e9,span_um=(N-1)*pitch*1e6,detuning=det,loss=loss,disorder=disorder,coherence_damping_parameter=coherence,angle_deg=angle,extinction_m2=float(ext),scattering_m2=float(scat),absorption_m2=float(absorb),enhancement=float(enhancement),cross_overlap=float(cross),optimistic_ratio=float(ratio)))
-                  if angle==0: assert abs(cross-2)<1e-10
+          # Finite Curie-Weiss electronic order parameter, not chemical conversion.
+          # Cycle-averaged optical bias from differential polarizability volume.
+          # H=-J*M^2/(2N)+(bias-optical_bias)*M/2.
+          # Exact equilibrium over magnetization sectors, with single-site
+          # heat-bath kinetics satisfying detailed balance.
+          for N,jratio,biasratio,volume,enhance,attempt in itertools.product((16,64,256,1024),(.5,1.,1.5,2.),(0.,.01,.1),(1e-29,1e-26,1e-23),(1.,1e4,1e8),(1e9,1e12)):
+              m=np.arange(N+1); M=2*m-N
+              J=jratio*kb*298.15; bias=biasratio*kb*298.15
+              logdeg=gammaln(N+1)-gammaln(m+1)-gammaln(N-m+1)
+              def state(intensity):
+                  optical=2*np.pi*volume*enhance*intensity/c
+                  H=-J*M*M/(2*N)+(bias-optical)*M/2
+                  p=softmax(logdeg-H/(kb*T))
+                  # Logistic heat-bath rates for adding/removing one ordered site.
+                  from scipy.special import expit
+                  up=(N-m[:-1])*attempt*expit(-(H[1:]-H[:-1])/(kb*T))
+                  down=m[1:]*attempt*expit((H[1:]-H[:-1])/(kb*T))
+                  diag=-np.r_[up,0.]-np.r_[0.,down]
+                  # Symmetric similarity transform of reversible generator.
+                  vals=eigh_tridiagonal(diag/attempt,np.sqrt(up/attempt)*np.sqrt(down/attempt),select='i',select_range=(N-1,N),eigvals_only=True)
+                  gap=max(0.,-vals[0]*attempt)
+                  tau=1/gap if gap>attempt*1e-12 else None
+                  mean=float(p@(m/N)); std=float(np.sqrt(p@((m/N-mean)**2)))
+                  assert abs(p.sum()-1)<1e-12
+                  return mean,std,tau,optical
+              lo=state(weak); hi=state(I); off=state(0.)
+              contrast=hi[0]-lo[0]
+              # Order parameter is NOT reflectance. Even ideal mapping must
+              # first meet these necessary contrast/noise/kinetic proxies.
+              passed=lo[0]<=.05 and contrast>=.5 and max(lo[1],hi[1])<=.05 and hi[2] is not None and off[2] is not None and hi[2]<=.01 and off[2]<=.1
+              rows.append(dict(N=N,J_over_kBT298=jratio,bias_over_kBT298=biasratio,polarizability_volume_m3=volume,field_intensity_enhancement=enhance,attempt_Hz=attempt,weak_order=lo[0],bright_order=hi[0],contrast=contrast,weak_std=lo[1],bright_std=hi[1],response_s=hi[2],recovery_s=off[2],optical_bias_over_kBT=hi[3]/(kb*T),proxy_pass=bool(passed)))
           def scalar(v):
               if isinstance(v,np.generic): return v.item()
               raise TypeError(type(v).__name__)
-          best=max(rows,key=lambda r:r['optimistic_ratio'])
-          selective=[r for r in rows if r['cross_overlap']<=.2294157339]
-          print('GS_MULTISCALE',json.dumps(dict(wavelength_nm=lam*1e9,count=len(rows),best=best,min_cross=min(r['cross_overlap'] for r in rows),selective_count=len(selective),best_selective=max(selective,key=lambda r:r['optimistic_ratio']) if selective else None,joint_proxy_count=sum(r['optimistic_ratio']>=1 for r in selective),qualified=0),default=scalar,allow_nan=False))
-          json.dump(dict(rows=rows,limitations='Finite 1D dipole chain; cross overlap is local quartic energy diagnostic, not full nonlinear scattering. No film packing, broadband transmission, thermal coherence derivation or atomistic mapping.'),open('results/multiscale.json','w'),default=scalar,allow_nan=False)
+          best=max(rows,key=lambda r:r['contrast'])
+          realistic=[r for r in rows if r['field_intensity_enhancement']==1]
+          passes=[r for r in rows if r['proxy_pass']]
+          print('GS_COOPERATIVE',json.dumps(dict(T_K=T,count=len(rows),best=best,best_unenhanced=max(realistic,key=lambda r:r['contrast']),proxy_passes=len(passes),best_pass=min(passes,key=lambda r:r['field_intensity_enhancement']) if passes else None,qualified=0),default=scalar,allow_nan=False))
+          json.dump(dict(rows=rows,limitations='Equilibrium finite mean-field electronic model, assumed optical differential polarizability and enhancement, reversible single-site kinetics; spectral gap is relaxation diagnostic not exact switching time; no optical mapping, hysteresis sweep, material realization or source selectivity.'),open('results/cooperative.json','w'),default=scalar,allow_nan=False)
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: multiscale-${{ matrix.wavelength }}
+          name: cooperative-${{ matrix.temperature }}
           path: results/
