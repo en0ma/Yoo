@@ -1,4 +1,4 @@
-name: V33.7 spectral packing and radiative capture consistency
+name: V33.8 separate capture reservoir momentum retention
 on:
   workflow_dispatch:
   pull_request:
@@ -4117,4 +4117,45 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v337-spectral-packing
+          path: results/
+  separate_capture_reservoir:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/reservoir.log
+          import numpy as np
+          import itertools,json
+          h=1.054571817e-34; e=1.602176634e-19; me=9.1093837e-31
+          flux=(10/300)/(1239.841984/550*e)
+          L=158.717102733e-6
+          rows=[]
+          for mass,width,tau,A,eta,transfer_width,U in itertools.product((1e-6,1e-5,1e-4,.01),(1e-8,1e-7,1e-6,1e-5),(1e-6,1e-4,.01),(.001,.01,.02),(.01,.1,1.),(.001,.01,.1,1.),(1e-6,1e-4,.01)):
+              # Gaussian angular diffusion during capture and transfer:
+              # retain the Fourier component at the long interaction scale.
+              sigma=2*np.pi/400e-9*np.deg2rad(transfer_width)
+              retention=np.exp(-.5*(L*sigma)**2)
+              density=flux*A*eta*tau*1e-12
+              interaction=U*density
+              cap=h*h/(2*mass*me*L*L)/e/(1.1*.193)
+              shift=.49*interaction*retention
+              # Treat randomized population as an additional common response.
+              cross=.05192803574927363+(1-retention)/max(retention,1e-300)
+              valid=width>=h/(tau*e)
+              proxy=valid and interaction<=cap and shift>=width and cross<=.06246722569464212
+              rows.append(dict(mass=mass,width_eV=width,lifetime_s=tau,absorption=A,transfer_yield=eta,angular_spread_deg=transfer_width,U_eV_um2=U,retention=float(retention),density_um2=density,shift_eV=float(shift),cross_proxy=float(cross),stable=bool(interaction<=cap),lifetime_ok=bool(valid),proxy=bool(proxy)))
+          passes=[r for r in rows if r['proxy']]
+          eligible=[r for r in rows if r['stable'] and r['lifetime_ok'] and r['cross_proxy']<=.06246722569464212]
+          summary=dict(count=len(rows),proxy_passes=len(passes),angular_stable_count=len(eligible),best=max(eligible,key=lambda r:r['shift_eV']/r['width_eV'],default=None),retention_required=1/(1+.06246722569464212-.05192803574927363),qualified=0)
+          print('GS_V338',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Hypothetical separate passive capture and reservoir. Gaussian momentum diffusion and common response penalty are phenomenological proxies, not derived optical scattering. Reservoir mass linewidth lifetime interaction and transfer yield not microscopically linked. No actual material qualification.'),open('results/reservoir.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v338-separate-reservoir
           path: results/
