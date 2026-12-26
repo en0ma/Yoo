@@ -1,4 +1,4 @@
-name: V29.4 uniaxial film tensor and angular feasibility
+name: V29.5 independent state tensor allocation and angular inverse design
 on:
   workflow_dispatch:
   pull_request:
@@ -1997,4 +1997,57 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v294-uniaxial-film
+          path: results/
+  independent_tensor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/tensor.log
+          import numpy as np
+          import itertools,json
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          w=2*np.pi*c/(np.arange(400.,700.0001,.5)*1e-9)
+          cold=[(.25,1.4003898035024791e20),(10.,2.8316657021876904e21)]
+          hot=[(2.,2.439691491300289e16),(2.5,1.933400837925973e16),(4.,8.516499505810048e20),(5.,2.1200110010336414e21)]
+          def chi(osc):
+              return sum(F*e*e/(me*eps)/((E*e/hb)**2-w*w-1j*.01*e/hb*w) for E,F in osc)
+          def film(ch,d,ns,angle,pol,s):
+              q=np.sin(np.deg2rad(angle)); k0=np.sqrt(1-q*q); ks=np.sqrt(ns*ns-q*q)
+              ep=1+s*ch/d; ez=1+(3-2*s)*ch/d
+              if pol=='TE':
+                  k=np.sqrt(ep-q*q+0j); y0,ys,y=k0,ks,k
+              else:
+                  k=np.sqrt(ep*(1-q*q/ez)+0j)
+                  k=np.where(k.imag<0,-k,k)
+                  y0,ys,y=1/k0,ns*ns/ks,ep/k
+              r01=(y0-y)/(y0+y); r12=(y-ys)/(y+ys)
+              p=np.exp(1j*w/c*k*d); den=1+r01*r12*p*p
+              r=(r01+r12*p*p)/den
+              t=4*y0*y*p/((y0+y)*(y+ys)*den)
+              R=abs(r)**2; T=ys/y0*abs(t)**2; A=1-R-T
+              assert min(A)>-1e-7
+              return T,R,A
+          rows=[]
+          for d,ns,sc,sh in itertools.product((1.6,5.,10.,20.,50.,100.),(1.,1.5),(.1,.25,.5,.75,1.,1.25,1.5),(.1,.25,.5,.75,1.,1.25,1.5)):
+              cases=[]
+              for angle,pol in itertools.product((0,15,30,45,60,75),('TE','TM')):
+                  tc,rc,ac=film(chi(cold),d*1e-9,ns,angle,pol,sc)
+                  th,rh,ah=film(chi(hot),d*1e-9,ns,angle,pol,sh)
+                  base=film(np.zeros_like(w),d*1e-9,ns,angle,pol,1.)[0]
+                  T=float(min(tc/base)); R=float(min(rh)); A=float(max(max(ac),max(ah)))
+                  cases.append(dict(angle=angle,pol=pol,T=T,R=R,A=A,proxy=T>=.95 and R>=.5 and A<=.02))
+              rows.append(dict(thickness_nm=d,substrate_index=ns,cold_inplane_scale=sc,cold_outofplane_scale=3-2*sc,hot_inplane_scale=sh,hot_outofplane_scale=3-2*sh,passes=sum(x['proxy'] for x in cases),min_T=min(x['T'] for x in cases),min_R=min(x['R'] for x in cases),max_A=max(x['A'] for x in cases),cases=cases))
+          summary=dict(architectures=len(rows),count=12*len(rows),proxy_passes=sum(r['passes'] for r in rows),all_angle_passes=sum(r['passes']==12 for r in rows),best=max(rows,key=lambda r:(r['passes'],r['min_R'])),qualified=0)
+          print('GS_V295',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Uniaxial homogeneous film with optic axis normal to interface; fixed trace oscillator budget, independent anisotropy cold and hot; trace conservation only, not directional TRK conservation; may require additional unmodeled transitions, semi-infinite lossless substrate. Tensor scaling is hypothetical, not a derived crystal response. No microscopic nonlinear mechanism, simultaneous sources, or packing qualification. Sampled angles and wavelengths.'),open('results/tensor.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v295-independent-tensor
           path: results/
