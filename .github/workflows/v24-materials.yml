@@ -1,9 +1,11 @@
-name: V35.1 screened exciton microscopic interaction budget
+name: V36 reservoir feasibility and spectral power audit
 on:
   workflow_dispatch:
   pull_request:
     paths:
       - '.github/workflows/v24-materials.yml'
+      - 'simulation/v36_reservoir.py'
+      - 'simulation/test_v36_reservoir.py'
 permissions:
   contents: read
   actions: read
@@ -4786,3 +4788,35 @@ jobs:
         with:
           name: v351-microscopic-exciton
           path: results/
+
+  v36_reservoir_feasibility:
+    runs-on: ubuntu-latest
+    needs: [inverse_reservoir_interaction, microscopic_exciton_budget]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==1.26.4
+      - uses: actions/download-artifact@v4
+        with:
+          name: v350-inverse-reservoir
+          path: v36-input/v350
+      - uses: actions/download-artifact@v4
+        with:
+          name: v351-microscopic-exciton
+          path: v36-input/v351
+      - name: Verify and screen (diagnostic, not qualification)
+        run: |
+          set -o pipefail
+          python -m unittest discover -s simulation -p 'test_v36_reservoir.py' -v
+          mkdir -p results
+          python simulation/v36_reservoir.py \
+            --inverse v36-input/v350/inverse.json \
+            --microscopic v36-input/v351/microscopic.json \
+            --output results/v36.json | tee results/v36.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v360-reservoir-feasibility
+          path: results/
+          if-no-files-found: error
