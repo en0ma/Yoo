@@ -1,4 +1,4 @@
-name: V28.0a stable stochastic switching and microscopic coherence audit
+name: V28.1 lattice packing oscillator and coherence consistency
 on:
   workflow_dispatch:
   pull_request:
@@ -1414,4 +1414,43 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v280-microscopic
+          path: results/
+  atomic_consistency:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          mkdir -p results
+          python -u - <<'PY' | tee results/atomic.log
+          import math,itertools,json
+          hbar=6.582119569e-16
+          N=1.3e20; f=16.; width=.02
+          rows=[]
+          for L,a,J,layers in itertools.product((10e-6,100e-6,1e-3),(.1e-9,.2e-9,.3e-9,.5e-9,1e-9),(.01,.1,1.),(1,4,16,64)):
+              tau=9.745269366069209e-9*(1e-3/L)**2
+              density=layers/a**2
+              thickness=layers*a
+              v=2*J*a/hbar
+              # Lorentz damping width gamma*hbar; amplitude decay 2/gamma.
+              T2=2*hbar/width
+              ell=v*T2
+              required_T2=L/v
+              max_width=2*hbar/required_T2
+              # TRK budget if f=16 is assigned to each effective optical site.
+              electrons_area=N*f
+              electrons_per_lattice_site=electrons_area/density
+              packing=density>=N
+              thin=thickness<=450e-9*.05
+              coherent=ell>=L and v*tau>=L
+              rows.append(dict(radius_m=L,pitch_m=a,J_eV=J,layers=layers,thickness_m=thickness,lattice_density_m2=density,required_oscillator_electrons_m2=electrons_area,min_active_electrons_per_lattice_site=electrons_per_lattice_site,group_speed_m_s=v,optical_T2_s=T2,coherence_length_m=ell,required_T2_s=required_T2,max_compatible_width_eV=max_width,linewidth_reduction=width/max_width,packing_proxy=packing,thin_proxy=thin,shared_coherence_proxy=coherent,joint_proxy=packing and thin and coherent))
+          eligible=[r for r in rows if r['packing_proxy'] and r['thin_proxy']]
+          summary=dict(count=len(rows),packing_thin_passes=len(eligible),shared_coherence_passes=sum(r['shared_coherence_proxy'] for r in rows),joint_passes=sum(r['joint_proxy'] for r in rows),best=min(eligible,key=lambda r:r['linewidth_reduction'],default=None),best_mm=min((r for r in eligible if r['radius_m']==1e-3),key=lambda r:r['linewidth_reduction'],default=None),qualified=0)
+          print('GS_V281',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Square lattice packing and equal layer spacing proxies. TRK electron budget necessary only; no actual composition. Optical Lorentz damping tied to transport coherence only in shared-coherence hypothesis; separate dark coherence may differ and requires microscopic coupling derivation. No optical recalculation, no material qualification.'),open('results/atomic.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v281-atomic-consistency
           path: results/
