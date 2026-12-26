@@ -1,4 +1,4 @@
-name: V30.0 direct optical electric magnetic inverse design
+name: V30.1 dimensional electric magnetic transition budgets
 on:
   workflow_dispatch:
   pull_request:
@@ -2330,4 +2330,43 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v300-direct-em
+          path: results/
+  microscopic_em_budget:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/microscopic-em.log
+          import math,itertools,json
+          e=1.602176634e-19; hb=1.054571817e-34; me=9.1093837e-31; eps=8.8541878128e-12; c=299792458.; mu=1/(eps*c*c); mub=e*hb/(2*me)
+          E=[.1,.5,1.,1.5,3.5,4.,6.,10.,20.,50.]
+          ec=[.021565086568941516]*9+[24.940747987309692]
+          eh=[.7507000345531354,1.3178594394523506,0,0,1.4318302629913975,3.1572136301702853,1.3205694018161616,1.4130069103969292,5.022403511158082,10.721250575891824]
+          mc=[.00843116415434704]*9+[25.008429977473554]
+          mh=[6.586912384349513,.20391052279366628,4.646558618482321,.4761473067460349,1.5500149107191987,1.4171382839497653,6.061658476141282,.6630702448488515,.5850112837463186,2.8938884230857216]
+          # z=-i E W/(E0^2-E^2-i gamma E); W numeric in eV.
+          # electric W=F e^2 hbar/(me eps c e).
+          # magnetic W=2 mu N |moment|^2 E0/(hbar c), E0 numeric eV.
+          factor=me*eps*c/(e*hb)
+          electric_total=sum(ec)*factor
+          electric_moved=sum(max(0,b-a) for a,b in zip(ec,eh))*factor
+          rows=[]
+          for pitch,layers,active,moment in itertools.product((.2,.3,.5,1.),(1,4,16,64),(.01,.1,1.),(1.,10.,100.,1000.)):
+              density=layers/(pitch*1e-9)**2*active
+              # Optimistic independent transition budget: one moment per active site,
+              # sum of squared moments over transitions bounded by moment^2.
+              magnetic_required=max(sum(w*hb*c/(2*mu*en) for w,en in zip(weights,E)) for weights in (mc,mh))
+              required_mub=math.sqrt(magnetic_required/density)/mub
+              rows.append(dict(pitch_nm=pitch,layers=layers,active_fraction=active,moment_budget_mub=moment,thickness_nm=pitch*layers,active_sites_m2=density,electric_oscillators_per_site=electric_total/density,electric_redistributed_per_site=electric_moved/density,magnetic_rms_moment_required_mub=required_mub,proxy=bool(pitch*layers<=20 and electric_total/density<=16 and required_mub<=moment)))
+          summary=dict(count=len(rows),electric_total_m2=electric_total,electric_redistributed_m2=electric_moved,magnetic_squared_moment_per_area_SI=magnetic_required,proxy_passes=sum(r['proxy'] for r in rows),best_thin=min((r for r in rows if r['thickness_nm']<=20),key=lambda r:r['magnetic_rms_moment_required_mub']),qualified=0)
+          print('GS_V301',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Independent localized electric and magnetic dipole oscillator interpretation of normalized GSTC weights; optimistic per-site budgets, no actual composition, collective current modes may obey different constraints. No mechanism for intensity-driven redistribution, no simultaneous source selectivity. Leading V30.0 weights transcribed from CI log.'),open('results/microscopic-em.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v301-microscopic-em
           path: results/
