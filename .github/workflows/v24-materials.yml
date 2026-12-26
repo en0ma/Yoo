@@ -1,4 +1,4 @@
-name: V31.4 cooperative domain population energy and noise audit
+name: V31.5 analytic cooperative population feasibility
 on:
   workflow_dispatch:
   pull_request:
@@ -3113,4 +3113,55 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v314-cooperative-domain
+          path: results/
+  analytic_population_window:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/window.log
+          import numpy as np
+          import itertools,json
+          e=1.602176634e-19; kb=8.617333262e-5
+          inventory=6.566072039856357e21
+          target=3.013427677836008e21/inventory
+          photon=1239.841984/550
+          flux=(10/300)/(photon*e)
+          # x = hot photon rate times lifetime; b = thermal rate times lifetime.
+          # p_hot-p_cold = (1-r)*x/((1+b+x)*(1+b+r*x)).
+          rows=[]
+          for contrast,A,tau,G in itertools.product((10.,30.,100.,300.,1000.),(.001,.01,.02),(1e-6,1e-4,1e-3,.01),(.1,.2,.3,.4,.6,1.,2.)):
+              r=1/contrast; b=np.exp(-G/(kb*358.15))
+              u=1+b
+              xmax=(.01/.99-b)/r
+              # Quadratic inequality for redistribution at hottest temperature.
+              aa=target*r; bb=target*u*(1+r)-(1-r); cc=target*u*u
+              disc=bb*bb-4*aa*cc
+              if disc<0 or bb>=0 or xmax<=0: continue
+              lo=2*cc/(-bb+np.sqrt(disc)); hi=min(xmax,(-bb+np.sqrt(disc))/(2*aa))
+              if hi<lo: continue
+              x=lo
+              F=x*inventory/(flux*A*tau)
+              density=inventory/F; radius=np.sqrt(1/(np.pi*density))
+              vals=[]
+              for T in (253.15,298.15,358.15):
+                  bt=np.exp(-G/(kb*T))
+                  p0=(bt+r*x)/(1+bt+r*x); p1=(bt+x)/(1+bt+x)
+                  vals.append((p0,p1-p0,np.sqrt(p1*(1-p1)/(density*1e-6))))
+              noise=max(v[2] for v in vals)
+              # Minimum domain size is optimal for independent-domain noise.
+              rows.append(dict(contrast=contrast,absorption=A,lifetime_s=tau,free_energy_eV=G,x_min=float(lo),x_max=float(hi),domain_strength=float(F),radius_m=float(radius),max_cold_population=float(max(v[0] for v in vals)),min_redistribution=float(min(v[1] for v in vals)),max_population_sd=float(noise),proxy=bool(noise<=.01 and G<=photon)))
+          ref=[r for r in rows if r['contrast']==100 and r['proxy']]
+          summary=dict(grid_count=420,feasible_windows=len(rows),proxy_passes=sum(r['proxy'] for r in rows),reference_passes=len(ref),best_reference=min(ref,key=lambda r:r['domain_strength']) if ref else None,required_fraction=target,qualified=0)
+          print('GS_V315',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Analytic independent binary domain rate model; assumes constant absorption, full spectral transfer per activation, unit quantum yield, no overlap or optical feedback. Contrast sweep changes ordinary illumination while keeping bright illumination 10 lux. No microscopic mechanism or simultaneous selectivity.'),open('results/window.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v315-analytic-window
           path: results/
