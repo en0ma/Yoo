@@ -1,4 +1,4 @@
-name: V34.6 reciprocal capture confinement consistency
+name: V34.7 separate capture reservoir detailed balance
 on:
   workflow_dispatch:
   pull_request:
@@ -4533,4 +4533,65 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v346-reciprocal-capture
+          path: results/
+  separate_capture_balance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          pip install 'numpy<2'
+          mkdir -p results
+          python -u - <<'PY' | tee results/balance.log
+          import numpy as np,itertools,json
+          h=1.054571817e-34;e=1.602176634e-19;me=9.1093837e-31;kb=1.380649e-23;c=299792458.
+          E=1239.841984/550;flux=(10/300)/(E*e);L=158.717102733e-6
+          k=2*np.pi/400e-9*np.sin(np.deg2rad(np.arange(0,76,5)))
+          T=np.array([253.15,298.15,358.15])[:,None]
+          n=2.;g=.01;mx=.01;tx=1e-4;gx=1e-5
+          Ec=np.sqrt(E**2+(h*c*k/(n*e))**2)[None,:]
+          Ex=E+.5+h*h*k*k/(2*mx*me*e)+1e-4*(T-298.15)
+          delta=Ex-Ec;split=np.sqrt(delta**2+4*g*g);X=.5*(1-delta/split)
+          Er=(Ec+Ex-split)/2
+          ac=(h*c/(n*e))**2;cp=ac*k/Ec;cpp=ac/Ec-ac**2*k*k/Ec**3
+          xp=h*h*k/(mx*me*e);xpp=h*h/(mx*me*e)
+          curvature=(1-X)*cpp+X*xpp-2*g*g*(xp-cp)**2/split**3
+          mass=h*h/(curvature*e*me)
+          cap=h*h/(2*mass*me*L*L)/e/(1.1*.193)
+          # Uniform incident photon spectrum, fixed capture ceiling and no upconversion.
+          lo=1239.841984/700;hi=1239.841984/400
+          rows=[]
+          for offset,Q,kf,kc,sigma,A in itertools.product((0.,.25,.5,1.),(1e10,1e11,1e12),(1e6,1e9,1e12),(1e6,1e9,1e12),(.0001,.001,.01,.1),(.001,.01,.02)):
+              reservoir=Er-offset
+              if np.any(reservoir<=0):continue
+              # Integrate a uniform spectrum of capture states with equal degeneracy.
+              energies=np.linspace(lo,hi,257)
+              gap=energies[None,None,:]-reservoir[:,:,None]
+              allowed=gap>=0
+              forward=kf*allowed
+              # Reverse rate is averaged over the assumed normalized capture manifold.
+              back=np.mean(forward*np.exp(-np.maximum(gap,0)*e/(kb*T[:,:,None])),axis=2)
+              fwd=np.mean(forward/(forward+kc),axis=2)
+              gamma=(1-X)*Ec*e/(h*Q)+X/tx
+              # Eliminate capture population; back transfer can recycle or decay.
+              loss=gamma+back*kc/(kf+kc)
+              tau=1/loss
+              retention=.9990537489138709*np.exp(-.5*(L*2*np.pi/400e-9*np.deg2rad(sigma))**2)
+              density=flux*A*fwd*tau*1e-12
+              interaction=X*X*.1*density
+              width=X*gx+(1-X)*Ec/Q+h*back/e
+              ratio=.49*interaction*retention/width
+              stability=np.divide(cap,interaction,out=np.full_like(interaction,1e100),where=interaction>0)
+              score=min(float(ratio.min()),float(stability.min()),float(retention/.9895707261527006))
+              rows.append(dict(offset_eV=offset,Q=Q,forward_rate=kf,capture_loss=kc,transfer_spread_deg=sigma,absorption=A,min_capture_yield=float(fwd.min()),max_reverse_rate=float(back.max()),min_shift_width_ratio=float(ratio.min()),retention=float(retention),min_stability_ratio=float(stability.min()),score=score,proxy=bool(score>=1)))
+          passes=[r for r in rows if r['proxy']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),best=max(rows,key=lambda r:r['score']),qualified=0)
+          print('GS_V347',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Phenomenological separate capture manifold, normalized equal degeneracy, downhill-only transfer, approximate detailed balance and recycling, assumed rigid reservoir offset without changing mixing, independent momentum spread and transfer rates. No microscopic phonon transfer or actual optical scattering.'),open('results/balance.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v347-separate-capture-balance
           path: results/
