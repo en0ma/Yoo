@@ -1,4 +1,4 @@
-name: V25.1 self consistent nonlinear diffraction
+name: V25.2 nonlocal differential probe scattering
 on:
   workflow_dispatch:
   pull_request:
@@ -149,4 +149,48 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v251-nonlinear
+          path: results/
+  differential:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/differential.log
+          import numpy as np,itertools,json
+          from scipy.optimize import brentq
+          # Translation invariant real symmetric Gaussian intensity kernel.
+          # P(x)=E(x) convolution(K,|E|^2). Conservative at fundamental frequency.
+          # Exact linearization about uniform pump, including conjugate idler.
+          rows=[]
+          for wl,angle,L,a in itertools.product((450e-9,550e-9,650e-9),(.01,.1,1,5,45),(0,1e-6,10e-6,100e-6,1e-3),(.2,1.,2.,4.)):
+              x=brentq(lambda x:x*(1+x*x)-a,0,a)
+              u=1/(1-1j*x); pump_R=abs(u-1)**2
+              q=2*np.pi/wl*np.sin(np.deg2rad(angle))
+              K=np.exp(-.5*(q*L)**2)
+              Y=np.cos(np.deg2rad(angle))
+              A=a*abs(u)**2*(1+K); B=a*u*u*K
+              mat=np.array([[Y-1j*A,-1j*B],[1j*B.conjugate(),Y+1j*A]],complex)
+              s,idler_conj=np.linalg.solve(mat,np.array([Y,0],complex))
+              idler=idler_conj.conjugate()
+              T=abs(s)**2; R=abs(s-1)**2; idler_power=2*abs(idler)**2
+              # Differential signal-idler flux relation (pump supplies energy).
+              balance=abs(T+R-idler_power-1)
+              assert balance<1e-10
+              rows.append(dict(wavelength_nm=wl*1e9,angle_deg=angle,nonlocal_length_um=L*1e6,normalized_Kerr=a,kernel=K,pump_R=pump_R,probe_T=T,probe_R=R,idler_power=idler_power,flux_error=balance,proxy_pass=bool(pump_R>=.5 and .95<=T<=1.05 and idler_power<=.01)))
+          def scalar(v):
+              if isinstance(v,np.generic): return v.item()
+              raise TypeError(type(v).__name__)
+          strong=[r for r in rows if r['pump_R']>=.5]
+          summary=dict(count=len(rows),strong_count=len(strong),proxy_passes=sum(r['proxy_pass'] for r in rows),best_strong=max(strong,key=lambda r:r['probe_T']),best_low_idler=max((r for r in strong if r['idler_power']<=.01),key=lambda r:r['probe_T'],default=None),qualified=0)
+          print('GS_V252',json.dumps(summary,default=scalar,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Scalar monochromatic differential probe about uniform pump; Gaussian nonlocal kernel assumed, not derived. Uniform pump index shift persists even when grating coupling vanishes. Normalized nonlinearity not material-realistic; no stability or temporal response.'),open('results/differential.json','w'),default=scalar,allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v252-differential
           path: results/
