@@ -1,4 +1,4 @@
-name: V28.9 constrained multioscillator inverse optical design
+name: V29.0 electric sheet conductivity distance and spectral bounds
 on:
   workflow_dispatch:
   pull_request:
@@ -1775,4 +1775,40 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v289-multioscillator
+          path: results/
+  conductivity_bound:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/bound.log
+          import math,itertools,json
+          Z0=376.730313668
+          # z=Z0*sigma, passive Re(z)>=0.
+          # t=2/(2+z), r=-z/(2+z).
+          # Cold T>=t0 implies |z|<=2 sqrt(1/t0-1).
+          # Hot R>=r0 implies |z|>=2 sqrt(r0/(1-r0)).
+          # Triangle inequality gives sharp pointwise distance, attained
+          # by lossless same-sign imaginary conductivities.
+          rows=[]
+          for T,R,wl in itertools.product((.95,.98,.99),(.1,.25,.5,.75,.9),range(400,701,10)):
+              cold=2*math.sqrt(1/T-1)
+              hot=2*math.sqrt(R/(1-R))
+              delta=max(0,hot-cold)
+              zc=1j*cold; zh=1j*max(hot,cold)
+              tc=abs(2/(2+zc))**2; rh=abs(zh/(2+zh))**2
+              assert tc>=T-1e-12 and rh>=R-1e-12
+              assert abs(abs(zh-zc)-delta)<1e-12
+              rows.append(dict(T_target=T,R_target=R,wavelength_nm=wl,cold_max_normalized_sigma=cold,hot_min_normalized_sigma=hot,min_delta_sigma_S=delta/Z0,min_delta_sheet_chi_m=delta*wl*1e-9/(2*math.pi),witness_cold_T=tc,witness_hot_R=rh))
+          summary=dict(count=len(rows),reference=[r for r in rows if r['T_target']==.95 and r['R_target']==.5 and r['wavelength_nm']==550][0],qualified=0)
+          print('GS_V290',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Sharp pointwise bound for passive scalar electric sheet in vacuum at normal incidence only. Lossless witness at each frequency is not necessarily causal broadband realizable. No magnetic response, multilayers, substrate, angle or simultaneous source selectivity. No microscopic material qualification.'),open('results/bound.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v290-conductivity-bound
           path: results/
