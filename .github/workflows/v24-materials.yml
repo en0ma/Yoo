@@ -1,4 +1,4 @@
-name: V24.4.3a dynamic response serialization fix
+name: V24.4.4 multiscale coupled dipole feasibility
 on:
   workflow_dispatch:
   pull_request:
@@ -41,7 +41,7 @@ jobs:
         with:
           name: nonlinear-targets
           path: results/
-  dynamic:
+  multiscale:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -58,69 +58,58 @@ jobs:
       - run: |
           set -o pipefail
           mkdir -p results
-          python -u - <<'PY' | tee results/dynamic.log
-          import numpy as np, itertools,json,os
-          from scipy.linalg import eigh,solve
-          from scipy.special import softmax
-          e=1.602176634e-19; eps=8.8541878128e-12; c=299792458.
-          lam=float(os.environ['WAVELENGTH']); photon=1239.841984/lam
-          k=2*np.pi/(lam*1e-9); I=10/300
+          python -u - <<'PY' | tee results/multiscale.log
+          import numpy as np, itertools, json, os
+          from scipy.linalg import solve
+          lam=float(os.environ['WAVELENGTH'])*1e-9
+          k=2*np.pi/lam; eps=8.8541878128e-12; c=299792458.
+          I=10/300; E=np.sqrt(2*I/(eps*c))
           target=2/(k*.75*(I/(eps*c)))
+          rng=np.random.default_rng(442)
           rows=[]
-          # Rotating-wave single-excitation ring with thermal reset Lindblad
-          # generator gamma*(rho_eq*trace(rho)-rho), positive and trace preserving.
-          # Energies and linewidths in eV; field peak in V/angstrom.
-          for N,gap,J,width,T,angle in itertools.product((2,4,8),(1.5,2.3,3.),(-.2,.2),(.01,.1),(253.15,358.15),(0,5,45)):
-              H=np.zeros((N+1,N+1)); H[1:,1:]=np.eye(N)*gap
-              for i in range(N):
-                  j=(i+1)%N; H[i+1,j+1]=H[j+1,i+1]=J
-              en,U=eigh(H); eq=(U*softmax(-en/(8.617333262e-5*T)))@U.T
-              n=N+1; eye=np.eye(n); ident=np.eye(n*n)
-              # In-plane positions at 0.5 nm pitch; optical phase from incidence.
-              x=np.arange(N)*.5e-9
-              a=np.ones(N,dtype=complex); b=np.exp(1j*k*x*np.sin(np.deg2rad(angle)))
-              A=np.zeros((n,n),complex); B=A.copy(); A[1:,0]=a; B[1:,0]=b
-              Hr=H.copy(); Hr[1:,1:]-=photon*np.eye(N)
-              L=-1j*(np.kron(eye,Hr)-np.kron(Hr.T,eye))-width*ident
-              # Perturbative steady-state recursion avoids subtraction of tiny fields.
-              def V(D):
-                  return .5j*(np.kron(eye,D)-np.kron(D.T,eye))
-              va=V(A+A.conj().T)
-              rho0=eq.reshape(-1,order='F').astype(complex)
-              from scipy.linalg import lu_factor,lu_solve
-              lu=lu_factor(L)
-              def step(v,r): return lu_solve(lu,-v@r)
-              r1=step(va,rho0); r2=step(va,r1); r3=step(va,r2)
-              def pol(D,r): return 2*np.trace(D.conj().T@r.reshape((n,n),order='F'))
-              # Phase-average weak probe derivative to isolate intensity cross term
-              # for independently phased same-frequency beams.
-              cross=0j
-              for phase in (0,np.pi/2,np.pi,3*np.pi/2):
-                  D=B*np.exp(1j*phase); vb=V(D+D.conj().T)
-                  rb=step(vb,rho0)
-                  mixed=step(vb,r2)+step(va,step(vb,r1))+step(va,step(va,rb))
-                  cross+=pol(D,mixed)/4
-              density=1e19/N; conv=e*1e-10*density/eps
-              linear=pol(A,r1)*conv/1e10
-              cubic=pol(A,r3)*conv/1e30*4/3
-              crosschi=cross*conv/1e30*4/3
-              # Sheet linear scattering only; no nonlinear qualification.
-              z=-1j*k*linear; t=2/(2+z); r=t-1
-              trans=abs(t)**2; refl=abs(r)**2; absorption=1-trans-refl
-              assert abs(np.trace(rho0.reshape((n,n),order='F'))-1)<1e-10
-              assert max(abs(np.trace(v.reshape((n,n),order='F'))) for v in (r1,r2,r3))<1e-7
-              if angle==0: assert abs(crosschi-2*cubic)<1e-8*max(abs(cubic),1e-100)
-              rows.append(dict(N=N,gap_eV=gap,J_eV=J,width_eV=width,T_K=T,angle_deg=angle,linear_real_m=linear.real,linear_imag_m=linear.imag,chi3_real=cubic.real,chi3_imag=cubic.imag,cross_real=crosschi.real,cross_imag=crosschi.imag,cross_ratio=abs(crosschi)/max(abs(cubic),1e-100),target_ratio=abs(cubic.real)/target,T_linear=trans,R_linear=refl,A_linear=absorption))
-          def json_scalar(value):
-              if isinstance(value,np.generic): return value.item()
-              raise TypeError(f'Unsupported JSON value: {type(value).__name__}')
-          assert json.loads(json.dumps(dict(n=np.int64(1),b=np.bool_(True),x=np.float64(.5)),default=json_scalar,allow_nan=False)) == dict(n=1,b=True,x=.5)
-          best=max(rows,key=lambda r:r['target_ratio'])
-          transparent=[r for r in rows if r['T_linear']>=.95 and r['A_linear']>=-1e-10]
-          print('GS_DYNAMIC',json.dumps(dict(wavelength_nm=lam,count=len(rows),best=best,transparent_count=len(transparent),best_transparent=max(transparent,key=lambda r:r['target_ratio']) if transparent else None,min_cross_ratio=min(r['cross_ratio'] for r in rows),joint_proxy_passes=sum(r['target_ratio']>=1 and r['cross_ratio']<=.2294157339 and r['T_linear']>=.95 and r['A_linear']>=-1e-10 for r in rows)),default=json_scalar,allow_nan=False))
-          json.dump(dict(rows=rows,limitations='RWA single-excitation thermal reset model; same-frequency phase-averaged probe, no full Maxwell feedback, no atomistic validation'),open('results/dynamic.json','w'),indent=2,default=json_scalar,allow_nan=False)
+          # Transverse electric point dipoles along a 1D chain in vacuum.
+          # p/eps = alpha*E_local; outgoing Green function with radiation reaction.
+          # Local cubic perturbation is a phenomenological building block, not atomistic.
+          for N,pitch,det,loss,disorder,coherence in itertools.product((8,32,128),(10e-9,100e-9,300e-9),(-2.,0.,2.),(.01,.1),(0.,.05),(1.,10.)):
+              x=np.arange(N)*pitch
+              dist=abs(x[:,None]-x[None,:]); mask=dist>0
+              G=np.zeros((N,N),complex); r=dist[mask]
+              G[mask]=np.exp(1j*k*r)/(4*np.pi)*(k*k/r+1j*k/r**2-1/r**3)
+              # Positive additional damping represents finite coherence phenomenologically.
+              # Do not truncate the radiative Green function (would risk nonpassivity).
+              inv=(k**3/(6*np.pi))*(det+disorder*rng.standard_normal(N)-1j*(1+loss+1/coherence))
+              M=np.diag(inv)-G
+              a=np.ones(N,complex)
+              p=solve(M,a); local=inv*p
+              ext=k*np.imag(np.vdot(a,p))
+              # Radiation matrix includes self radiation; material loss is nonnegative.
+              rad=np.imag(G)+np.eye(N)*k**3/(6*np.pi)
+              scat=k*np.real(np.vdot(p,rad@p))
+              absorb=k*np.sum((-inv.imag-k**3/(6*np.pi))*abs(p)**2)
+              assert abs(ext-scat-absorb)<1e-8*max(abs(ext),1e-30)
+              assert min(ext,scat,absorb)>=-1e-25
+              # Independent site local Kerr source, propagated through same Green operator.
+              # Effective modal overlap normalized to independent dipoles.
+              selfterm=np.sum(abs(local)**4)
+              for angle in (0,.1,1,5,45):
+                  b=np.exp(1j*k*x*np.sin(np.deg2rad(angle)))
+                  probe=inv*solve(M,b)
+                  cross=2*np.sum(abs(local)**2*abs(probe)**2)/max(selfterm,1e-300)
+                  enhancement=selfterm/N
+                  # Optimistic sheet benchmark using previous strongest transparent dynamic magnitude.
+                  chi=5.120116599690257e-26
+                  ratio=chi*enhancement/target
+                  rows.append(dict(N=N,pitch_nm=pitch*1e9,span_um=(N-1)*pitch*1e6,detuning=det,loss=loss,disorder=disorder,coherence_damping_parameter=coherence,angle_deg=angle,extinction_m2=float(ext),scattering_m2=float(scat),absorption_m2=float(absorb),enhancement=float(enhancement),cross_overlap=float(cross),optimistic_ratio=float(ratio)))
+                  if angle==0: assert abs(cross-2)<1e-10
+          def scalar(v):
+              if isinstance(v,np.generic): return v.item()
+              raise TypeError(type(v).__name__)
+          best=max(rows,key=lambda r:r['optimistic_ratio'])
+          selective=[r for r in rows if r['cross_overlap']<=.2294157339]
+          print('GS_MULTISCALE',json.dumps(dict(wavelength_nm=lam*1e9,count=len(rows),best=best,min_cross=min(r['cross_overlap'] for r in rows),selective_count=len(selective),best_selective=max(selective,key=lambda r:r['optimistic_ratio']) if selective else None,joint_proxy_count=sum(r['optimistic_ratio']>=1 for r in selective),qualified=0),default=scalar,allow_nan=False))
+          json.dump(dict(rows=rows,limitations='Finite 1D dipole chain; cross overlap is local quartic energy diagnostic, not full nonlinear scattering. No film packing, broadband transmission, thermal coherence derivation or atomistic mapping.'),open('results/multiscale.json','w'),default=scalar,allow_nan=False)
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: dynamic-${{ matrix.wavelength }}
+          name: multiscale-${{ matrix.wavelength }}
           path: results/
