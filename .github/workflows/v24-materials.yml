@@ -1,4 +1,4 @@
-name: V31.3 population coupled dark-state spectral transfer
+name: V31.4 cooperative domain population energy and noise audit
 on:
   workflow_dispatch:
   pull_request:
@@ -3063,4 +3063,54 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v313-dark-state
+          path: results/
+  cooperative_domain_audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/domain.log
+          import numpy as np
+          import itertools,json
+          e=1.602176634e-19; kb=8.617333262e-5
+          inventory=6.566072039856357e21; target=3.013427677836008e21/inventory
+          photon=1239.841984/550
+          rows=[]
+          # Optimistic independent two-state domains with detailed-balance
+          # thermal rates and at most one absorbed photon per activation.
+          for F,tau,A,barrier,T in itertools.product((1e4,1e6,1e8,1e10,1e12), (1e-6,1e-4,1e-3,.01),(.001,.01,.02),(.1,.3,.6,1.,2.),(253.15,298.15,358.15)):
+              density=inventory/F
+              # barrier here is the free-energy difference, not kinetic barrier.
+              thermal=np.exp(-barrier/(kb*T))/tau
+              def pop(lux):
+                  flux=(lux/300)/(photon*e)
+                  rate=flux*A/density
+                  return (rate+thermal)/(rate+thermal+1/tau)
+              p0,p1=pop(.1),pop(10.)
+              radius=np.sqrt(1/(np.pi*density))
+              # Independent domain binomial noise in a 1 mm square aperture.
+              count=density*1e-6
+              noise=np.sqrt(p1*(1-p1)/count)
+              # At most one photon energy available per activation; no
+              # assertion that this creates the required spectrum.
+              energy_ok=barrier<=photon
+              rows.append(dict(domain_strength=F,lifetime_s=tau,absorption=A,free_energy_eV=barrier,temperature_K=T,cold_population=p0,hot_population=p1,redistribution=p1-p0,radius_m=float(radius),aperture_population_sd=float(noise),energy_per_strength_eV=barrier/F,proxy=bool(p0<=.01 and p1-p0>=target and noise<=.01 and energy_ok)))
+          groups={}
+          for r in rows:
+              key=tuple(r[k] for k in ('domain_strength','lifetime_s','absorption','free_energy_eV'))
+              groups.setdefault(key,[]).append(r)
+          robust=[g for g in groups.values() if all(r['proxy'] for r in g)]
+          best=min(robust,key=lambda g:g[0]['domain_strength']) if robust else None
+          summary=dict(count=len(rows),proxy_passes=sum(r['proxy'] for r in rows),temperature_robust_groups=len(robust),best_robust=best,required_fraction=target,qualified=0)
+          print('GS_V314',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Optimistic independent binary domains; full oscillator redistribution per activation assumed, fixed absorption and lifetime, no microscopic mechanism or kinetic barrier derivation, no optical scattering or simultaneous selectivity. Free energy per strength is not a microscopic excitation energy.'),open('results/domain.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v314-cooperative-domain
           path: results/
