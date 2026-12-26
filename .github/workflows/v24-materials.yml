@@ -1,4 +1,4 @@
-name: V26.4 dimensional coupled resonance material requirements
+name: V26.5 broadband channel power budget and packing
 on:
   workflow_dispatch:
   pull_request:
@@ -683,4 +683,46 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v264-dimensional
+          path: results/
+  broadband_budget:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/broadband.log
+          import math,itertools,json
+          c=299792458.; eps=8.8541878128e-12
+          drive=35.93813663804626
+          lo=450e-9; hi=650e-9; wl=550e-9
+          omega=2*math.pi*c/wl
+          rows=[]
+          # Optimistic disjoint spectral channels of constant fractional width.
+          # Flat spectral irradiance per logarithmic wavelength, perfect routing
+          # within each bin, no reuse of incident power across channels.
+          for Q,D,lux,Vscale,eta,fill in itertools.product((10.,100.,1e3,1e4,1e5,1e6,1e8),(10e-6,100e-6,1e-3),(10.,100.,1000.),(.1,1.,10.),(.1,1.),(.1,1.)):
+              gamma=omega/(2*Q)
+              n=max(1,math.ceil(math.log(hi/lo)*Q/fill))
+              P=eta*lux/300*math.pi*(D/2)**2
+              per=P/n
+              V=Vscale*wl**3
+              g=drive*gamma**2/per
+              chi=4*eps*V*g/(3*omega)
+              # Geometric active volume proxy only, excludes couplers and spacing.
+              totalV=n*V
+              thickness=totalV/(math.pi*(D/2)**2)
+              on=50.36214128828104/gamma
+              off=8.38841252958196/gamma
+              rows.append(dict(Q=Q,aperture_um=D*1e6,lux=lux,mode_volume_lambda3=Vscale,coupling_efficiency=eta,channel_spacing_fraction=fill,channels=n,total_power_W=P,per_channel_power_W=per,required_abs_bulk_chi3=chi,active_volume_equivalent_thickness_um=thickness*1e6,on_s=on,off_s=off,proxy_pass=chi<=1e-18 and thickness<=1e-3 and on<=.01 and off<=.1))
+          passes=[r for r in rows if r['proxy_pass']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),passes10lux=sum(r['lux']==10 for r in passes),best10lux=min((r for r in rows if r['lux']==10),key=lambda r:r['required_abs_bulk_chi3']),fewest_channels_pass=min(passes,key=lambda r:r['channels'],default=None),qualified=0)
+          print('GS_V265',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Optimistic spectral partition budget, not a broadband scattering simulation. Bare linewidth used as assumed channel width; no guarantee of reflection throughout bins. Flat log-spectrum and equal channel power, representative 550 nm material calibration, perfect independent routing apart from assumed efficiency. Active volume is a packing proxy, not a lower bound for overlapping modes. No angular selectivity, material loss, dispersion or fabrication validation.'),open('results/broadband.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v265-broadband
           path: results/
