@@ -1,4 +1,4 @@
-name: V30.6 electric bilayer emergent magnetic response audit
+name: V30.7 robust dielectric bilayer inverse design
 on:
   workflow_dispatch:
   pull_request:
@@ -2636,4 +2636,66 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v306-electric-bilayer
+          path: results/
+  robust_bilayer:
+    runs-on: ubuntu-latest
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/robust-bilayer.log
+          import numpy as np
+          from scipy.optimize import minimize
+          import itertools,json
+          energies=np.array([.1,.5,1.,1.5,3.5,4.,6.,10.,20.,50.]); n=len(energies)
+          def evaluate(x,wl,angles,d,ns,width):
+              E=1239.841984/wl[:,None]
+              k=-1j*E/(energies**2-E**2-1j*width*E)
+              q=np.sin(np.deg2rad(angles))[:,None]
+              a=np.sqrt(1-q*q); b=np.sqrt(2.25-q*q); g=np.sqrt(ns*ns-q*q)
+              y=np.r_[a,1/a]; s=np.r_[b,2.25/b]; h=np.r_[g,ns*ns/g]
+              phase=2*np.pi*d*g/wl; phase=np.r_[phase,phase]
+              p=np.cos(phase); u=-1j*np.sin(phase)/h; v=-1j*h*np.sin(phase)
+              out=[]
+              for z1,z2 in ((k@x[:n],k@x[2*n:3*n]),(k@x[n:2*n],k@x[3*n:])):
+                  A=p+u*z2; B=u; C=z1*A+v+p*z2; D=z1*u+p
+                  den=y*(A+B*s)+C+D*s
+                  t=2*y/den; r=(y*(A+B*s)-C-D*s)/den
+                  T=s/y*abs(t)**2; R=abs(r)**2
+                  out.append((T,R,1-T-R))
+              return out[0][0]/(4*y*s/(y+s)**2),out[1][1],out[0][2],out[1][2]
+          eq=np.zeros((2,4*n));eq[0,:n]=1;eq[0,n:2*n]=-1;eq[1,2*n:3*n]=1;eq[1,3*n:]=-1
+          initial=np.array([.014963416]*9+[25.00248131597,2.632594666,.880558346,12.536318583,1.061961959,0,3.883581395,1.08207958,1.246396503,.061576806,1.752084224]+[0]*9+[24.982475175,3.174119951,.874599261,5.003995133,.867829092,1.568909926,.0959062646,2.5701245988,1.310974579,1.970222028,7.545794344])
+          rows=[]
+          for ns,d,width in itertools.product((1.,1.45,1.7),(10.,20.,40.),(.001,.01,.02)):
+              wl=np.arange(400.,701.,10.); angles=np.arange(0.,76.,15.)
+              def loss(x):
+                  t,r,a,b=evaluate(x,wl,angles,d,ns,width)
+                  z=np.concatenate([(t-.98).ravel(),(r-.52).ravel(),(.01-a).ravel(),(.01-b).ravel()])
+                  return float(np.mean(np.minimum(z,0)**2)+1e-11*np.sum(x*x))
+              res=minimize(loss,initial,method='SLSQP',bounds=[(0,100)]*(4*n),constraints=[{'type':'eq','fun':lambda x:eq@x},{'type':'ineq','fun':lambda x:100-x.reshape(4,n)[::2].sum()}],options={'maxiter':200,'ftol':1e-13})
+              x=res.x; cases=[]
+              for dd,nn,ww in itertools.product((d-1,d,d+1),(ns-.02 if ns>1 else ns,ns+.02),(width,width*2)):
+                  t,r,a,b=evaluate(x,np.arange(400.,700.001,.5),np.arange(0.,75.001,2.5),dd,nn,ww)
+                  cases.append([float(t.min()),float(r.min()),float(max(a.max(),b.max())),float(min(a.min(),b.min()))])
+              t,r,a,b=evaluate(x,np.arange(400.,700.001,.5),np.arange(0.,75.001,2.5),d,ns,width)
+              nominal=[float(t.min()),float(r.min()),float(max(a.max(),b.max()))]
+              worst=[min(z[0] for z in cases),min(z[1] for z in cases),max(z[2] for z in cases)]
+              conserved=bool(max(abs(eq@x))<1e-6 and x.reshape(4,n)[::2].sum()<=100+1e-6 and min(z[3] for z in cases)>=-1e-8)
+              violation=max(0,.95-worst[0],.5-worst[1],worst[2]-.02)
+              conversion=9.1093837e-31*8.8541878128e-12*299792458/(1.602176634e-19*1.054571817e-34)
+              rows.append(dict(index=ns,separation_nm=d,width_eV=width,nominal=nominal,worst=worst,conserved=conserved,violation=violation,proxy=bool(conserved and violation<=1e-7),oscillator_inventory_m2=float(x.reshape(4,n)[::2].sum()*conversion),redistributed_inventory_m2=float((abs(x[:n]-x[n:2*n]).sum()+abs(x[2*n:3*n]-x[3*n:]).sum())*.5*conversion),weights=x.tolist()))
+          summary=dict(count=len(rows),proxy_passes=sum(r['proxy'] for r in rows),best=min(rows,key=lambda r:(not r['conserved'],r['violation'])),qualified=0)
+          print('GS_V307',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Nominal optimization with sampled tolerance audit, nondispersive lossless spacer, prescribed cold/hot Lorentz weights, no nonlinear mechanism, no simultaneous illumination, no continuous certification or atomistic packing validation.'),open('results/robust-bilayer.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v307-robust-bilayer
           path: results/
