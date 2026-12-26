@@ -1,4 +1,4 @@
-name: V26.6 inverse broadband radiance and lifetime constraints
+name: V26.7 resonance loss and differential thermal tolerance
 on:
   workflow_dispatch:
   pull_request:
@@ -772,4 +772,35 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v266-inverse
+          path: results/
+  tolerance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/tolerance.log
+          import math,itertools,json
+          wl=550e-9; ng=1.5
+          rows=[]
+          # Preserve V26.2 bright internal loss budget .005 and dark decay .01.
+          # Dark mode optimistically spends its entire decay budget on absorption.
+          for Q,alpha,beta,dt,strain in itertools.product((8489131.386431986,1e8,84891313109.6794),(1e-8,1e-6,1e-4,.01,1.),(0.,1e-12,1e-10,1e-8,1e-6),(1.,60.),(0.,1e-12,1e-9,1e-6)):
+              qa=2*math.pi*ng/(wl*alpha)
+              bright_loss=Q/qa
+              dark_loss=100*Q/qa
+              # Differential drift of bright/dark modes, common drift excluded.
+              mismatch=2*Q*(abs(beta)*dt+abs(strain))
+              rows.append(dict(Q=Q,dark_Q=100*Q,absorption_per_m=alpha,differential_thermal_coefficient_per_K=beta,temperature_excursion_K=dt,differential_fractional_strain=strain,bright_absorption_fraction=bright_loss,dark_absorption_fraction=dark_loss,differential_detuning_bright_halfwidths=mismatch,max_bright_alpha=.005*2*math.pi*ng/(wl*Q),max_dark_alpha=2*math.pi*ng/(wl*100*Q),max_differential_beta=.1/(2*Q*dt),proxy_pass=bright_loss<=.005 and dark_loss<=1 and mismatch<=.1))
+          passes=[r for r in rows if r['proxy_pass']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),passes_by_Q={str(q):sum(r['Q']==q for r in passes) for q in (8489131.386431986,1e8,84891313109.6794)},target10lux=next(r for r in rows if r['Q']==84891313109.6794 and r['temperature_excursion_K']==60),qualified=0)
+          print('GS_V267',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Uniform full-overlap absorption Q estimate with assumed group index 1.5. Differential drift only; common spectral drift, scattering, thermorefractive noise, nonlinear loss and fabrication not modeled. Detuning tolerance 0.1 bright halfwidth is an assumed screen, not derived from coupled-mode performance. No actual material data. References: https://doi.org/10.1038/s41467-022-30966-5 and https://pmc.ncbi.nlm.nih.gov/articles/PMC7039911/'),open('results/tolerance.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v267-tolerance
           path: results/
