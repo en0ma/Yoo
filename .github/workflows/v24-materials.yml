@@ -1,4 +1,4 @@
-name: V28.1 lattice packing oscillator and coherence consistency
+name: V28.2 hybrid bright dark electronic coherence tradeoff
 on:
   workflow_dispatch:
   pull_request:
@@ -1453,4 +1453,39 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v281-atomic-consistency
+          path: results/
+  hybrid_coherence:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/hybrid.log
+          import numpy as np
+          import math,itertools,json
+          hb=6.582119569e-16
+          v=2*1.*.3e-9/hb
+          rows=[]
+          for L,g,delta,gd in itertools.product((10e-6,100e-6,1e-3),np.geomspace(1e-8,.1,15),(-.1,-.02,-.002,0.,.002,.02,.1),(1e-9,1e-7,1e-5,1e-3)):
+              H=np.array([[-.5j*.02,g],[g,delta-.5j*gd]],complex)
+              ev,U=np.linalg.eig(H)
+              for i in range(2):
+                  u=U[:,i]; weight=float(abs(u[0])**2/np.sum(abs(u)**2))
+                  width=float(-2*ev[i].imag)
+                  assert width>0
+                  assert abs(width-(weight*.02+(1-weight)*gd))<1e-10
+                  T2=2*hb/width; ell=v*T2
+                  rows.append(dict(radius_m=L,coupling_eV=float(g),detuning_eV=delta,dark_width_eV=gd,hybrid_width_eV=width,bright_weight=weight,T2_s=T2,optimistic_coherence_m=ell,coherence_proxy=bool(ell>=L),participation_proxy=bool(weight>=.01),joint_proxy=bool(ell>=L and weight>=.01)))
+          eligible=[r for r in rows if r['coherence_proxy']]
+          summary=dict(count=len(rows),coherence_passes=len(eligible),participation_passes=sum(r['participation_proxy'] for r in rows),joint_passes=sum(r['joint_proxy'] for r in rows),best_by_radius={str(L):max((r for r in eligible if r['radius_m']==L),key=lambda r:r['bright_weight'],default=None) for L in (10e-6,100e-6,1e-3)},analytic_bright_weight_upper={str(L):min(1.,2*hb*v/L/.02) for L in (10e-6,100e-6,1e-3)},qualified=0)
+          print('GS_V282',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Passive two-mode linear Hamiltonian with independent diagonal losses. Bright weight is a participation proxy, not optical oscillator strength or nonlinear modulation. 1 percent threshold illustrative. Optimistically assigns full lattice group speed to hybrid modes. No microscopic material or nonlinear scattering qualification.'),open('results/hybrid.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v282-hybrid-coherence
           path: results/
