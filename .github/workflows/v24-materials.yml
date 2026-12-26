@@ -1,4 +1,4 @@
-name: V27.7 domain lifetime scaling and propagation constraints
+name: V27.8 stochastic collective domain photon statistics
 on:
   workflow_dispatch:
   pull_request:
@@ -1233,4 +1233,56 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v277-lifetime
+          path: results/
+  stochastic_domains:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/stochastic.log
+          import numpy as np
+          import math,json,itertools
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          N=1.3e20; L0=math.sqrt(2e8/(math.pi*N))
+          w=2*np.pi*c/(np.arange(450,651,2)*1e-9)
+          def alpha(E):
+              return e*e*16/(me*eps)/((E*e/hb)**2-w*w-1j*.02*e/hb*w)
+          a,b=alpha(15.),alpha(1.5)
+          rows=[]
+          # Birth-death process for whole-domain excitations. Each excitation
+          # optimistically activates the entire domain; no microscopic claim.
+          # Birth rate depends on optical state; death rate n/tau.
+          for L,t0,lux in itertools.product((L0,1e-6,10e-6,100e-6,1e-3),(.00025,.0005,.001,.002),(.1,10.)):
+              area=math.pi*L*L; tau=t0*(L0/L)**2
+              def spec(active):
+                  t=2/(2-1j*w/c*N*(b if active else a))
+                  T=abs(t)**2; R=abs(t-1)**2; A=1-T-R
+                  assert min(A)>=-1e-9
+                  return T,R,np.maximum(A,0)
+              cold,hot=spec(False),spec(True)
+              rates=[float(area*lux/300*np.mean(s[2]/(hb*w))) for s in (cold,hot)]
+              # Exact stationary weights: w0=1, wn=lambda0*tau*(lambda1*tau)^(n-1)/n!
+              # P(active)=lambda0/lambda1*(exp(lambda1*tau)-1)/(1+same).
+              z=rates[1]*tau
+              odds=rates[0]*tau*(math.expm1(z)/z if z else 1.)
+              p=odds/(1+odds)
+              T=(1-p)*cold[0]+p*hot[0]; R=(1-p)*cold[1]+p*hot[1]; A=(1-p)*cold[2]+p*hot[2]
+              sd=math.sqrt(p*(1-p))*abs(hot[1]-cold[1])
+              rows.append(dict(radius_m=L,reference_tau_s=t0,tau_s=tau,lux=lux,cold_birth_rate_s=rates[0],hot_birth_rate_s=rates[1],active_probability=p,min_mean_T=float(min(T)),min_mean_R=float(min(R)),max_mean_A=float(max(A)),max_instantaneous_R_sd=float(max(sd)),mean_cold_wait_s=1/rates[0]))
+          pairs=[]
+          for weak,bright in zip(rows[::2],rows[1::2]):
+              ok=weak['min_mean_T']>=.95 and bright['min_mean_R']>=.5 and max(weak['max_mean_A'],bright['max_mean_A'])<=.02
+              pairs.append(dict(weak=weak,bright=bright,optical_proxy=ok,noise_proxy=ok and bright['max_instantaneous_R_sd']<=.05))
+          summary=dict(count=len(rows),pairs=len(pairs),optical_passes=sum(p['optical_proxy'] for p in pairs),noise_passes=sum(p['noise_proxy'] for p in pairs),best=max(pairs,key=lambda p:p['bright']['min_mean_R']),qualified=0)
+          print('GS_V278',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,pairs=pairs,limitations='Alternative stochastic whole-domain binary activation model, not a unique discretization of V27.7. Assumes one absorbed photon activates entire domain, exponential independent excitation lifetimes and state-dependent Poisson arrivals. Incoherent time-averaged intensities; instantaneous single-domain noise not observer averaged noise. No mode selectivity, microscopic interaction or material validation.'),open('results/stochastic.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v278-stochastic
           path: results/
