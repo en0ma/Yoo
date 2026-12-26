@@ -1,4 +1,4 @@
-name: V28.7 collective photonic mediation and saturation scaling
+name: V28.8 inverse oscillator redistribution and optical feasibility
 on:
   workflow_dispatch:
   pull_request:
@@ -1683,4 +1683,43 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v287-collective-photonic
+          path: results/
+  oscillator_redistribution:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2'
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/redistribution.log
+          import numpy as np
+          import itertools,json,math
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          w=2*np.pi*c/(np.arange(400,701,2)*1e-9)
+          def alpha(E,width):
+              return e*e/(me*eps)/((E*e/hb)**2-w*w-1j*width*e/hb*w)
+          def spec(a):
+              t=2/(2-1j*w/c*a); T=abs(t)**2; R=abs(t-1)**2; A=1-T-R
+              assert min(A)>=-1e-9
+              return float(min(T)),float(min(R)),float(max(A))
+          rows=[]
+          for N,f,E0,E1,width in itertools.product((1e19,1.3e20,1e21),(1.,4.,16.),(6.,10.,15.),(.1,.5,1.,1.5,2.,3.),(.001,.01,.02,.1)):
+              a0=N*f*alpha(E0,width); a1=N*f*alpha(E1,width)
+              cold=spec(a0)
+              if cold[0]<.95 or cold[2]>.02: continue
+              for x in np.geomspace(1e-10,1.,201):
+                  hot=spec(a0+x*(a1-a0))
+                  if hot[1]>=.5 and hot[2]<=.02:
+                      rows.append(dict(N=N,f=f,cold_eV=E0,active_eV=E1,width_eV=width,fraction=float(x),redistributed_strength_per_site=float(x*f),redistributed_strength_m2=float(N*f*x),cold_min_T=cold[0],hot_min_R=hot[1],max_A=max(cold[2],hot[2]),independent_population_ratio_10um=float(x*N*math.pi*1e-10/100)))
+                      break
+          summary=dict(configurations=648,conditional_passes=len(rows),best=min(rows,key=lambda r:r['redistributed_strength_m2'],default=None),smallest_fraction=min(rows,key=lambda r:r['fraction'],default=None),qualified=0)
+          print('GS_V288',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Fixed transition energies, positive Lorentz oscillators and conserved total oscillator strength. Sampled transfer fractions, not exact minima. Independent cold and hot spectra, no simultaneous probe selectivity or microscopic redistribution mechanism. Population ratio assumes each excitation redistributes at most one site full oscillator budget; not a universal bound. No material qualification.'),open('results/redistribution.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v288-oscillator-redistribution
           path: results/
