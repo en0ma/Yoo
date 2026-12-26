@@ -1,4 +1,4 @@
-name: V27.5 finite domain modal population selectivity
+name: V27.6 self consistent domain scaling and angular resolution
 on:
   workflow_dispatch:
   pull_request:
@@ -1120,4 +1120,59 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: v275-modal-population
+          path: results/
+  domain_scaling:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<2' scipy
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          python -u - <<'PY' | tee results/domain.log
+          import numpy as np
+          from scipy.special import j1
+          from scipy.optimize import brentq
+          import math,itertools,json
+          c=299792458.; eps=8.8541878128e-12; e=1.602176634e-19; me=9.1093837e-31; hb=1.054571817e-34
+          wl=np.arange(450,651,2)*1e-9; w=2*np.pi*c/wl
+          N=1.3e20
+          def alpha(E):
+              return e*e*16/(me*eps)/((E*e/hb)**2-w*w-1j*.02*e/hb*w)
+          a,b=alpha(15.),alpha(1.5)
+          def spec(cov,Y=1.):
+              t=2*Y/(2*Y-1j*w/c*N*(a+cov*(b-a)))
+              T=abs(t)**2; R=abs(t-1)**2; A=1-T-R
+              assert min(A)>=-1e-9
+              return T,R,np.maximum(A,0)
+          rows=[]
+          for L,tau in itertools.product((math.sqrt(2e8/(math.pi*N)),1e-6,10e-6,100e-6,1e-3),(.0005,.001,.002)):
+              M=math.pi*L*L*N
+              def rhs(x,lux):
+                  return float(M*lux/300/N*np.mean(spec(-np.expm1(-x))[2]/(hb*w))*(1-x/M)-x/tau)
+              grid=np.r_[0.,np.geomspace(1e-12,M,240)]
+              def roots(lux):
+                  vals=[rhs(x,lux) for x in grid]
+                  return [(brentq(lambda x:rhs(x,lux),l,r,xtol=1e-15),fl>0) for l,r,fl,fr in zip(grid[:-1],grid[1:],vals[:-1],vals[1:]) if fl*fr<0]
+              weak,bright=roots(.1),roots(10.)
+              if not weak or not bright: continue
+              cold,hot=[float(-np.expm1(-rr[0][0])) for rr in (weak,bright)]
+              unique=len(weak)==len(bright)==1 and weak[0][1] and bright[0][1]
+              pump=spec(hot); base=spec(cold)
+              for angle,pol in itertools.product((0.,.01,.1,1.,5.,15.,45.,75.),('TE','TM')):
+                  th=math.radians(angle); q=w/c*math.sin(th)*L
+                  overlap=np.ones_like(q); nz=q!=0; overlap[nz]=(2*j1(q[nz])/q[nz])**2
+                  T,R,A=spec(cold+(hot-cold)*overlap,math.cos(th) if pol=='TE' else 1/math.cos(th))
+                  good=bool(unique and min(base[0])>=.95 and min(pump[1])>=.5 and min(T)>=.95 and max(max(A),max(pump[2]),max(base[2]))<=.02)
+                  rows.append(dict(radius_m=L,sites=M,tau_s=tau,angle_deg=angle,pol=pol,cold_coverage=cold,hot_coverage=hot,unique=bool(unique),min_cold_T=float(min(base[0])),min_pump_R=float(min(pump[1])),min_probe_T=float(min(T)),max_A=float(max(max(A),max(pump[2]),max(base[2]))),proxy_pass=good))
+          passes=[r for r in rows if r['proxy_pass']]
+          summary=dict(count=len(rows),proxy_passes=len(passes),passes_by_angle={str(angle):sum(r['angle_deg']==angle for r in passes) for angle in (0.,.01,.1,1.,5.,15.,45.,75.)},best_angle=min(passes,key=lambda r:(r['angle_deg'],r['radius_m']),default=None),qualified=0)
+          print('GS_V276',json.dumps(summary,allow_nan=False))
+          json.dump(dict(summary=summary,rows=rows,limitations='Self-consistent separate pump and cold populations, assumed circular Fourier modal overlap for infinitesimal probe. No microscopic reservoir mechanism, no coherent or finite probe feedback, no transient or energy validation at enlarged domains. Sampled roots not proof of uniqueness.'),open('results/domain.json','w'),allow_nan=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v276-domain
           path: results/
