@@ -4906,3 +4906,31 @@ jobs:
           name: v390-passive-amplification
           path: results/
           if-no-files-found: error
+
+  v40_multimode_force:
+    runs-on: ubuntu-latest
+    needs: v39_passive_amplification
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==1.26.4
+      - uses: actions/download-artifact@v4
+        with:
+          name: v390-passive-amplification
+          path: v40-input
+      - name: Audit collective force and independent image readout
+        run: |
+          set -o pipefail
+          python -m unittest discover -s simulation -p 'test_v40_multimode_force.py' -v
+          mkdir -p results
+          python simulation/v40_multimode_force.py --v39 v40-input/v39.json --output results/v40.json | tee results/v40.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v400-multimode-force
+          path: results/
+          if-no-files-found: error
