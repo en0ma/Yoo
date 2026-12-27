@@ -4878,3 +4878,31 @@ jobs:
           name: v380-modal-architecture
           path: results/
           if-no-files-found: error
+
+  v39_passive_amplification:
+    runs-on: ubuntu-latest
+    needs: v38_modal_architecture
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==1.26.4 scipy==1.12.0
+      - uses: actions/download-artifact@v4
+        with:
+          name: v380-modal-architecture
+          path: v39-input
+      - name: Audit optical and thermal-mechanical amplification (diagnostic only)
+        run: |
+          set -o pipefail
+          python -m unittest discover -s simulation -p 'test_v39_passive_amplification.py' -v
+          mkdir -p results
+          python simulation/v39_passive_amplification.py --v38 v39-input/v38.json --output results/v39.json | tee results/v39.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v390-passive-amplification
+          path: results/
+          if-no-files-found: error
