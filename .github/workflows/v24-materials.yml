@@ -4934,3 +4934,31 @@ jobs:
           name: v400-multimode-force
           path: results/
           if-no-files-found: error
+
+  v41_localized_distributed:
+    runs-on: ubuntu-latest
+    needs: v40_multimode_force
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==1.26.4
+      - uses: actions/download-artifact@v4
+        with:
+          name: v400-multimode-force
+          path: v41-input
+      - name: Audit localized mirrors and distributed passive elastic modes
+        run: |
+          set -o pipefail
+          python -m unittest discover -s simulation -p 'test_v41_localized_distributed.py' -v
+          mkdir -p results
+          python simulation/v41_localized_distributed.py --v40 v41-input/v40.json --output results/v41.json | tee results/v41.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v410-localized-distributed
+          path: results/
+          if-no-files-found: error
