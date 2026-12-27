@@ -1,0 +1,83 @@
+name: Azo excited-state pathway screening
+on:
+  workflow_dispatch:
+jobs:
+  scan:
+    strategy:
+      fail-fast: false
+      matrix:
+        candidate: [azobenzene, push_pull]
+        coordinate: [torsion, inversion]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash -el {0}
+    env:
+      CANDIDATE: ${{ matrix.candidate }}
+      COORDINATE: ${{ matrix.coordinate }}
+      OMP_NUM_THREADS: 2
+      OPENBLAS_NUM_THREADS: 2
+      MKL_NUM_THREADS: 2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: glareshield-chemistry
+          environment-file: simulation/chemistry-environment.yml
+      - run: |
+          mkdir -p results
+          python -u - <<'PY'
+          import os,csv,math
+          from rdkit import Chem
+          from rdkit.Chem import AllChem,rdMolTransforms
+          from pyscf import gto,dft,tdscf
+          import numpy as np
+          candidate=os.environ['CANDIDATE']
+          mode=os.environ['COORDINATE']
+          smiles={'azobenzene':r'c1ccc(/N=N\c2ccccc2)cc1','push_pull':r'CN(C)c1ccc(/N=N\c2ccc([N+](=O)[O-])cc2)cc1'}
+          mol=Chem.AddHs(Chem.MolFromSmiles(smiles[candidate]))
+          assert AllChem.EmbedMolecule(mol,randomSeed=42)==0
+          AllChem.MMFFOptimizeMolecule(mol)
+          ids=mol.GetSubstructMatch(Chem.MolFromSmarts('[c]-[N]=[N]-[c]'))
+          assert len(ids)==4
+          conf=mol.GetConformer()
+          start=rdMolTransforms.GetDihedralDeg(conf,*ids) if mode=='torsion' else rdMolTransforms.GetAngleDeg(conf,*ids[:3])
+          targets=[start]+([30,60,90,120,150,179] if mode=='torsion' else [130,140,150,160,170,175])
+          props=AllChem.MMFFGetMoleculeProperties(mol)
+          assert props is not None
+          energies=[]
+          with open('results/path.csv','w') as f:
+              w=csv.writer(f);w.writerow(['candidate','coordinate','target_deg','actual_deg','root','ground_relative_eV','excitation_eV','excited_relative_eV','oscillator_strength'])
+              for i,target in enumerate(targets):
+                  m=Chem.Mol(mol)
+                  c=m.GetConformer()
+                  if mode=='torsion': rdMolTransforms.SetDihedralDeg(c,*ids,target)
+                  else: rdMolTransforms.SetAngleDeg(c,*ids[:3],target)
+                  ff=AllChem.MMFFGetMoleculeForceField(m,props)
+                  if mode=='torsion': ff.MMFFAddTorsionConstraint(*ids,False,target-.1,target+.1,100.)
+                  else: ff.MMFFAddAngleConstraint(*ids[:3],False,target-.1,target+.1,100.)
+                  ff.Initialize()
+                  status=ff.Minimize(maxIts=3000)
+                  actual=rdMolTransforms.GetDihedralDeg(c,*ids) if mode=='torsion' else rdMolTransforms.GetAngleDeg(c,*ids[:3])
+                  assert status==0 and abs(actual-target)<2,(status,actual,target)
+                  Chem.MolToXYZFile(m,f'results/point_{i}.xyz')
+                  atoms=[(a.GetSymbol(),tuple(c.GetAtomPosition(a.GetIdx()))) for a in m.GetAtoms()]
+                  mf=dft.RKS(gto.M(atom=atoms,basis='def2-svp',unit='Angstrom')).density_fit()
+                  mf.xc='CAM-B3LYP'
+                  e=mf.kernel()
+                  assert mf.converged
+                  energies.append(e)
+                  td=tdscf.TDA(mf);td.nstates=6;td.kernel()
+                  assert np.all(td.converged)
+                  for root,(exc,osc) in enumerate(zip(td.e,td.oscillator_strength()),1):
+                      row=[candidate,mode,target,actual,root,(e-energies[0])*27.211386,exc*27.211386,(e-energies[0]+exc)*27.211386,osc]
+                      w.writerow(row);f.flush();print('GS_EXCITED',row,flush=True)
+          print('GS_PATH_MAX_RELATIVE_EV',(max(energies)-energies[0])*27.211386,flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: excited-path-${{ matrix.candidate }}-${{ matrix.coordinate }}
+          path: results/

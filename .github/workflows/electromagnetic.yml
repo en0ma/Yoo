@@ -1,0 +1,81 @@
+name: Electromagnetic simulation
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  simulation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: glareshield
+          environment-file: simulation/environment.yml
+      - name: Run RCWA and FDTD benchmarks
+        run: python simulation/verify.py
+      - name: Screen switchable photonic gratings
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: python simulation/screen.py
+      - name: Screen multilayer Bragg reflectors
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: python simulation/bragg.py
+      - name: Screen dense multiband reflectors
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: python simulation/bragg_dense.py
+      - name: Independently validate multilayers with FDTD
+        env:
+          OMP_NUM_THREADS: '1'
+        run: python simulation/validate.py
+      - name: Evaluate chemical index and fabrication tolerances
+        run: python simulation/tolerance.py
+      - name: Quantify photon-limited activation requirements
+        run: python simulation/activation_budget.py
+      - name: Screen measured anisotropic liquid crystal indices
+        run: python simulation/anisotropic.py
+      - name: Evaluate thermal index matching sensitivity
+        run: python simulation/thermal.py
+      - name: Validate anisotropic oblique incidence
+        run: python simulation/oblique_lc.py
+      - name: Qualify full temperature range
+        run: python simulation/thermal_summary.py
+      - name: Evaluate cooperative activation kinetics
+        run: python simulation/cooperative_bound.py
+      - name: Screen full dielectric tensor matching
+        run: python simulation/tensor_match.py
+      - name: Quantify tensor matching fabrication tolerances
+        run: python simulation/tensor_tolerance.py
+      - name: Optimize wide angle reflection bands
+        run: python simulation/tensor_redshift.py
+      - name: Qualify combined manufacturing errors
+        run: python simulation/robust_redshift.py
+      - name: Report optical qualification
+        run: python simulation/qualification_report.py
+      - name: Calculate chemical selectivity bounds
+        run: python simulation/selectivity.py
+      - name: Evaluate chemical trigger budgets
+        run: |
+          python simulation/surface_photon_budget.py
+          python simulation/propagation_budget.py
+          python simulation/joint_trigger.py
+      - name: Screen directional optical triggers
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: python simulation/directional_trigger.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: electromagnetic-results
+          path: results/

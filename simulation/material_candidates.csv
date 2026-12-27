@@ -1,0 +1,6 @@
+material,birefringence,wavelength_nm,temperature_C,lower_nematic_C,clearing_C,source,notes
+SNUP04,0.26,633,40,-31.3,91.3,https://doi.org/10.1039/D3MA00042G,97.4 mPa s rotational viscosity; K11 7.9 pN
+2TFV-doped P02-F,0.28,,,-34,123.4,https://doi.org/10.1039/D3MA00042G,upper temperature derived from reported interval; verify index dispersion
+LCM-1107,0.312,1550,22,< -20,99.2,https://pdfs.semanticscholar.org/949b/3e22fdc9f9aadca1afe33b2acfc0fa27ecae.pdf,infrared measurement
+LCM-2018,0.344,1550,22,< -20,115.6,https://pdfs.semanticscholar.org/949b/3e22fdc9f9aadca1afe33b2acfc0fa27ecae.pdf,infrared measurement
+1929,0.3375,636,23,,,https://www.nature.com/articles/s41598-022-18530-z,temperature interval not extracted

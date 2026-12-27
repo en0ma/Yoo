@@ -1,0 +1,6 @@
+material,excitation,irradiance_mW_cm2,response,recovery,limitation,source
+Alkoxy azobenzene plus 5CB droplets,UV,20,less than 1 s,not quantified here,UV and high irradiance,https://www.sciencedirect.com/science/article/pii/S0021979725027390
+"4,4'-didodecylazobenzene",polarized pulsed UV,,100 ps molecular motion,5 ms reported,smectic phase 50 to 60 C and no headlight sensitivity established,https://www.nature.com/articles/s41467-019-12116-6
+Halogen bonded azobenzene complexes,395 nm,40,few seconds at 110 C,delayed birefringence recovery,high irradiance and temperature,https://doi.org/10.1021/acs.chemmater.6b03460
+Bent core azobenzene LC,365 460 560 nm,11.3,not quantified here,hours of cis stability,poor thermal recovery,https://www.mdpi.com/2073-4352/11/10/1265
+Azobenzene polysiloxane LC polymer,UV,,35 s near complete isotropization,not quantified here,slow response,https://doi.org/10.1021/ma2013173

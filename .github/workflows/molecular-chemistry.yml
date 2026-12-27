@@ -1,0 +1,34 @@
+name: Molecular chemistry screening
+on:
+  workflow_dispatch:
+jobs:
+  chemistry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash -el {0}
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          environment-file: simulation/chemistry-environment.yml
+          activate-environment: glareshield-chemistry
+      - name: Verify chemistry packages
+        run: |
+          python -c "import rdkit, pyscf; print(rdkit.__version__, pyscf.__version__)"
+          xtb --version
+      - name: Molecular kinetics
+        run: python simulation/molecular_kinetics.py
+      - name: Molecular electronic excitation screening
+        run: python simulation/molecular_screen.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: molecular-chemistry-results
+          path: results/

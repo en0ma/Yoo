@@ -1,0 +1,83 @@
+name: Intrinsic electronic nonlinearity
+on:
+  workflow_dispatch:
+jobs:
+  finite-field:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        molecule: [methane, benzene, biphenyl, naphthalene, anthracene, hexatriene, decapentaene, diphenylacetylene]
+    env:
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install pyscf rdkit numpy scipy
+      - name: Fixed-nuclei finite field and optical excitations
+        env:
+          CANDIDATE: ${{ matrix.molecule }}
+        run: |
+          python - <<'PY'
+          import os, numpy as np, csv
+          from rdkit import Chem
+          from rdkit.Chem import AllChem
+          from pyscf import gto,dft
+          name=os.environ['CANDIDATE']
+          smiles={'methane':'C','benzene':'c1ccccc1','biphenyl':'c1ccccc1-c2ccccc2','naphthalene':'c1ccc2ccccc2c1','anthracene':'c1ccc2cc3ccccc3cc2c1','hexatriene':'C=C/C=C/C=C','decapentaene':'C=C/C=C/C=C/C=C/C=C','diphenylacetylene':'c1ccccc1C#Cc2ccccc2'}[name]
+          m=Chem.AddHs(Chem.MolFromSmiles(smiles))
+          assert AllChem.EmbedMolecule(m,randomSeed=42)==0
+          assert AllChem.MMFFOptimizeMolecule(m,maxIters=1000)==0
+          xyz=m.GetConformer().GetPositions()
+          xyz-=xyz.mean(axis=0)
+          _,_,v=np.linalg.svd(xyz,full_matrices=False)
+          xyz=xyz@v.T
+          mol=gto.M(atom=[(a.GetSymbol(),tuple(p)) for a,p in zip(m.GetAtoms(),xyz)],basis='def2-svpd',unit='Angstrom',verbose=3)
+          mf=dft.RKS(mol)
+          mf.xc='CAM-B3LYP'
+          mf.grids.level=4
+          mf.conv_tol=1e-12
+          mf.conv_tol_grad=1e-7
+          mf.max_cycle=150
+          e0=mf.kernel()
+          assert mf.converged
+          dm=mf.make_rdm1()
+          h0=mf.get_hcore()
+          dip=mol.intor('int1e_r',comp=3)
+          rows=[]
+          for axis in range(3):
+              energies={0.:e0}
+              for f in [.001,.002,.004,.008]:
+                  for sign in [-1,1]:
+                      F=sign*f
+                      mf.get_hcore=lambda *args,F=F,axis=axis:h0+F*dip[axis]
+                      energies[F]=mf.kernel(dm0=dm)
+                      assert mf.converged
+              for h in [.001,.002,.004]:
+                  s=lambda f:energies[f]+energies[-f]
+                  gamma=(4*s(h)-s(2*h)-6*e0)/h**4
+                  alpha=(2*e0-s(h))/h**2
+                  rows.append([name,axis,h,alpha,gamma])
+                  print('GS_GAMMA',*rows[-1],flush=True)
+          with open('gamma.csv','w') as f:
+              w=csv.writer(f);w.writerow(['molecule','axis','field_au','alpha_au','gamma_au']);w.writerows(rows)
+          mf.get_hcore=lambda *args:h0
+          mf.kernel(dm0=dm)
+          assert mf.converged
+          td=mf.TDA();td.nstates=10
+          td.kernel()
+          with open('excitation.csv','w') as f:
+              w=csv.writer(f);w.writerow(['energy_eV','oscillator_strength','converged'])
+              for e,s,c in zip(td.e,td.oscillator_strength(),td.converged):
+                  w.writerow([e*27.211386,s,c])
+                  print('GS_EXCITATION',name,e*27.211386,s,c,flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: intrinsic-${{ matrix.molecule }}
+          path: '*.csv'

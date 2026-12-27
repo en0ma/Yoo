@@ -1,0 +1,61 @@
+name: Molecular antenna screening
+on:
+  workflow_dispatch:
+jobs:
+  antenna:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash -el {0}
+    env:
+      OMP_NUM_THREADS: 2
+      OPENBLAS_NUM_THREADS: 2
+      MKL_NUM_THREADS: 2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: glareshield-chemistry
+          environment-file: simulation/chemistry-environment.yml
+      - name: BODIPY parent reference
+        run: |
+          mkdir -p results
+          cd results
+          python -u - <<'PY'
+          import csv,subprocess
+          import numpy as np
+          from pathlib import Path
+          from rdkit import Chem
+          from rdkit.Chem import AllChem,rdMolDescriptors
+          from pyscf import gto,dft,tdscf
+          smi='[B-]1(F)(F)[N+]2=CC=CC2=CC3=CC=C[N]13'
+          mol=Chem.MolFromSmiles(smi)
+          assert mol is not None
+          assert Chem.GetFormalCharge(mol)==0
+          assert rdMolDescriptors.CalcMolFormula(mol)=='C9H7BF2N2',rdMolDescriptors.CalcMolFormula(mol)
+          mol=Chem.AddHs(mol)
+          assert AllChem.EmbedMolecule(mol,randomSeed=42)==0
+          if AllChem.UFFHasAllMoleculeParams(mol): AllChem.UFFOptimizeMolecule(mol)
+          Chem.MolToXYZFile(mol,'input.xyz')
+          p=subprocess.run(['xtb','input.xyz','--opt','tight','--gfn','2'],capture_output=True,text=True,check=True)
+          Path('xtb.log').write_text(p.stdout+p.stderr)
+          assert 'GEOMETRY OPTIMIZATION CONVERGED' in p.stdout
+          lines=Path('xtbopt.xyz').read_text().splitlines()
+          mf=dft.RKS(gto.M(atom=';'.join(lines[2:]),basis='def2-svp',unit='Angstrom'))
+          mf.xc='CAM-B3LYP'
+          mf.kernel()
+          assert mf.converged
+          td=tdscf.TDA(mf);td.nstates=8;td.kernel()
+          assert np.all(td.converged)
+          with open('antenna.csv','w') as f:
+              w=csv.writer(f);w.writerow(['root','energy_eV','wavelength_nm','oscillator_strength'])
+              for i,(e,s) in enumerate(zip(td.e*27.211386,td.oscillator_strength()),1):
+                  row=[i,e,1239.841984/e,s];w.writerow(row);print('GS_ANTENNA',row,flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: antenna-results
+          path: results/

@@ -1,0 +1,11 @@
+name: glareshield
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - numpy<2
+  - scipy
+  - pymeep
+  - pip
+  - pip:
+      - grcwa==0.1.2
