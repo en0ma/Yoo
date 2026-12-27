@@ -4962,3 +4962,31 @@ jobs:
           name: v410-localized-distributed
           path: results/
           if-no-files-found: error
+
+  v42_isolated_groups:
+    runs-on: ubuntu-latest
+    needs: v41_localized_distributed
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==1.26.4
+      - uses: actions/download-artifact@v4
+        with:
+          name: v410-localized-distributed
+          path: v42-input
+      - name: Test corrected momentum and isolated mode groups
+        run: |
+          set -o pipefail
+          python -m unittest discover -s simulation -v
+          mkdir -p results
+          python simulation/v42_isolated_groups.py --v41 v42-input/v41.json --output results/v42.json | tee results/v42.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v420-isolated-groups
+          path: results/
+          if-no-files-found: error

@@ -1,5 +1,11 @@
 # V41 — localized mirrors and distributed elastic modes
 
+**V42 erratum:** The original V41 force routine overwrote pupil overlap
+with reflected encounter gain, inadvertently multiplying glare force by
+a second encounter factor. Archived V41 counts and best-case figures below
+are historical, not valid predictive results. The corrected implementation
+and re-audit are in V42; no physical qualification was established.
+
 ## Provenance and objectives
 
 Read-only research based on en0ma/Yoo PR #1 head

@@ -68,4 +68,16 @@ class V41Tests(unittest.TestCase):
         self.assertLessEqual(a['R'],exact['R'].min()+1e-12)
         self.assertLessEqual(a['T_hot'],exact['T'].min()+1e-12)
 
+    def test_force_bound_and_weak_ratio(self):
+        # Perfect intercepted specular mirror, no angular cone tilt.
+        m=dict(R=np.ones((1,len(v.WL))),A=np.zeros((1,len(v.WL))),weights=np.array([1.]),cos=np.array([1.]))
+        g,b,*_=v.moments(*v.NOMINAL)
+        P=v.IRR*v.NOMINAL[0]*v.NOMINAL[1]
+        for n in (1,100,10000):
+            hot,cold,gain=v.force(m,v.NOMINAL,.012,n,0.)
+            self.assertAlmostEqual(hot/(2*.012*P*n/v.C),float(np.mean(g+.1*b)),places=13)
+            self.assertAlmostEqual(cold/hot,float(np.mean(.1*g+.1*b)/np.mean(g+.1*b)),places=13)
+            self.assertLessEqual(hot,2*.012*P*1.1*n/v.C)
+            self.assertEqual(gain,n)
+
 if __name__=='__main__':unittest.main()

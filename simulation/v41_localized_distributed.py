@@ -99,10 +99,11 @@ def mirror(material,kind,n,radius_um,na,ideal=False,extinction=0.):
 
 def force(m,geom,tap,n,loss,ratio=.1,weak=.1):
     g,b,_,_=moments(*geom)
-    # Per-ray sequential gain is averaged, not gain of average reflectance.
-    r=m['R']; g=encounter_gain(r,n,loss)
-    visits=np.divide(g,r,out=np.ones_like(r),where=r>0)
-    gain=m['weights']@((g+.5*m['A']*visits)*m['cos'][:,None])
+    # Keep pupil overlap distinct from reflected encounter gain.
+    # One optical momentum transfer per encounter, never gain squared.
+    r=m['R']; encounters=encounter_gain(r,n,loss)
+    visits=np.divide(encounters,r,out=np.ones_like(r),where=r>0)
+    gain=m['weights']@((encounters+.5*m['A']*visits)*m['cos'][:,None])
     P=IRR*geom[0]*geom[1]*math.cos(math.radians(geom[4]))
     return (2*tap*P/C*float(np.mean((g+ratio*b)*gain)),
             2*tap*P/C*float(np.mean((weak*g+ratio*b)*gain)),float(gain.mean()))
